@@ -25,7 +25,19 @@ on:
       # Include the workflow itself so a change to the release pipeline is
       # exercised by the very push that makes it.
       - '.github/workflows/**'
+<!-- ci:if :release-paths -->
+{{release-paths}}
+<!-- ci:endif -->
   workflow_dispatch:
+<!-- ci:if :bump-level -->
+    inputs:
+      level:
+        description: 'Version bump level'
+        required: false
+        default: 'patch'
+        type: choice
+        options: [patch, minor, major]
+<!-- ci:endif -->
 
 concurrency:
   group: release-${{ github.ref }}
@@ -40,6 +52,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+<!-- ci:if :apt -->
+
+      # The system binaries the suite shells out to. Without them, a suite that
+      # drives them skips its own cases instead of failing, so this step is a
+      # coverage gate rather than a convenience.
+      - name: Install the apt packages the suite drives
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends{{apt}}
+{{fd-symlink}}
+<!-- ci:endif -->
 
       - name: Setup Java
         uses: actions/setup-java@v6
@@ -62,6 +86,10 @@ jobs:
       - uses: DeLaGuardo/setup-clojure@13.7.0
         with:
           cli: 1.12.7.1681
+<!-- ci:if :extra-steps -->
+
+{{extra-steps}}
+<!-- ci:endif -->
 
       # Licence gate. LICENSE, version.edn :license and the src SPDX headers
       # must agree, and a published pom can never be retracted, so drift has to
@@ -71,6 +99,11 @@ jobs:
       - name: Verify licence
         run: |
           set -euo pipefail
+          has_build=$(clojure -M -e '(let [d (clojure.edn/read-string (slurp "deps.edn"))] (print (if (and (get-in d [:aliases :build]) (.exists (java.io.File. "build.clj"))) "yes" "no")))')
+          if [ "$has_build" != "yes" ]; then
+            echo "no :build alias resolving to a build.clj; skipping"
+            exit 0
+          fi
           out=$(clojure -T:build verify-license :strict true 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           if printf '%s\n' "$out" | grep -q 'WARNING: license inconsistency'; then
@@ -83,7 +116,7 @@ jobs:
       - name: Test
         run: |
           if [ -d test ]; then
-            clojure -M:test
+            clojure -M:test{{test-args}}
           else
             echo "no test/ directory — nothing to gate on"
           fi
@@ -101,7 +134,14 @@ jobs:
           printf '%s\n' "$BASE" > VERSION
 
       - name: Bump patch version
-        run: clojure -T:build bump :level :patch
+        run: clojure -T:build bump :level {{bump-level}}
+<!-- ci:if :changelog -->
+
+      # Runs AFTER the bump and BEFORE the tag, so the pending version
+      # describes itself. `changelog` regenerates CHANGELOG.md from the tags.
+      - name: Regenerate changelog
+        run: clojure -T:build changelog
+<!-- ci:endif -->
 
       - name: Deploy
         env:

@@ -84,15 +84,34 @@ jobs:
       # Resolves every pin from the registries before anything runs.
       - name: Resolve declared classpath
         run: clojure -P
+<!-- ci:if :apt -->
+
+      # The system binaries the suite shells out to. Without them, a suite that
+      # drives them skips its own cases instead of failing, so this step is a
+      # coverage gate rather than a convenience.
+      - name: Install the apt packages the suite drives
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends{{apt}}
+{{fd-symlink}}
+<!-- ci:endif -->
+<!-- ci:if :extra-steps -->
+
+{{extra-steps}}
+<!-- ci:endif -->
 
       # Runs the licence gate, for a repo whose deps.edn declares a :build
-      # alias that reaches hive-build.api. Skips on a repo without one.
+      # alias AND whose tree carries the build.clj that alias resolves to. A
+      # repo can declare the alias and ship no script; `clojure -T:build` then
+      # dies with "Namespace could not be found on classpath: build", so the
+      # step skips instead of failing on a build that is not there.
       - name: Verify licence
         run: |
           set -euo pipefail
-          has_build=$(clojure -M -e '(print (if (get-in (clojure.edn/read-string (slurp "deps.edn")) [:aliases :build]) "yes" "no"))')
+          has_build=$(clojure -M -e '(let [d (clojure.edn/read-string (slurp "deps.edn"))] (print (if (and (get-in d [:aliases :build]) (.exists (java.io.File. "build.clj"))) "yes" "no")))')
           if [ "$has_build" != "yes" ]; then
-            echo "no :build alias in deps.edn; skipping"
+            echo "no :build alias resolving to a build.clj; skipping"
             exit 0
           fi
           out=$(clojure -T:build verify-license :strict true 2>&1) || { printf '%s\n' "$out"; exit 1; }
@@ -116,6 +135,20 @@ jobs:
           sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
           bb --version
           bb test:bb
+<!-- ci:if :babashka-load -->
+
+      # Loads the namespaces under babashka rather than the JVM. A JVM-only
+      # class in an :import or a catch clause makes a namespace unloadable
+      # under bb while the JVM suite stays green, so this is the only check
+      # that can see it.
+      - name: Loads under babashka
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/bb.tar.gz \
+            "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz"
+          sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
+          bb -cp "$(clojure -Spath)" -e "(require {{babashka-requires}}) (println :bb-load-ok)"
+<!-- ci:endif -->
 
       # Runs whichever test entry point deps.edn declares.
       - name: Test
@@ -123,9 +156,9 @@ jobs:
           set -euo pipefail
           mode=$(clojure -M -e '(let [a (get-in (clojure.edn/read-string (slurp "deps.edn")) [:aliases :test])] (print (cond (:main-opts a) "main" (:exec-fn a) "exec" a "paths" :else "none")))')
           case "$mode" in
-            main) clojure -M:test ;;
+            main) clojure -M:test{{test-args}} ;;
             exec) clojure -X:test ;;
-            paths) clojure -Sdeps '{:deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}}' -M:test -m cognitect.test-runner ;;
+            paths) clojure -Sdeps '{:deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}}' -M:test -m cognitect.test-runner{{test-args}} ;;
             *)
               if [ -f bb.edn ] && grep -qF ' test' bb.edn; then
                 curl -fsSL -o /tmp/bb.tar.gz \

@@ -7,29 +7,58 @@
   fails when a managed copy differs from its template, or when any workflow in
   the repo pins an action at a major below the template's.
 
-  `render`, `action-majors`, `floors-for`, `drift-findings` and `unified-diff`
-  are pure functions over strings. Only the two task fns read and write files."
+  A repo that needs a step the template does not carry says so in its
+  version.edn under `:ci` (see bb-build.ci.knobs). A template marks the region
+  of such a step with the marker pairs below; the renderer keeps it when the
+  condition holds and drops the whole block when it does not. The rendered copy
+  is therefore a pure function of (template, the repo's :ci map, repo facts),
+  and ci:drift renders the same way before comparing hashes, so a repo with
+  knobs is still byte-checked.
+
+  `render`, `render-with`, `action-majors`, `floors-for`, `drift-findings` and
+  `unified-diff` are pure functions over strings. Only the task fns read and
+  write files."
   (:require [babashka.cli :as cli]
             [babashka.fs :as fs]
             [clojure.java.io :as io]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [bb-build.ci.knobs :as knobs]))
 
-;; ── what a forge looks like on disk ─────────────────────────────────────────
+;; -- how a template expresses a condition ----------------------------------
 
-(def forges
-  "Per forge: the workflow directory a repo uses, and the template resource
-  rendered under each managed file name. staging-gate.yml is one file for both
-  forges. The release template is not fixed on Gitea: a repo with a tracked
-  VERSION releases PINNED (bump, commit, tag) and one without releases ROLLING
-  (0.{minor}.{git-count-revs}, no bump), so :release-templates names both and
-  the mode is decided per repo."
-  {:github {:dir       ".github/workflows"
-            :templates {"staging-gate.yml" "bb_build/templates/staging-gate.yml"
-                        "release.yml"      "bb_build/templates/release-clojars.yml"}}
-   :gitea  {:dir       ".gitea/workflows"
-            :templates {"staging-gate.yml" "bb_build/templates/staging-gate.yml"}
-            :release-templates {:pinned  "bb_build/templates/release-gitea.yml"
-                                :rolling "bb_build/templates/release-gitea-rolling.yml"}}})
+(def marker-open "<!-- ci:if")
+(def marker-else "<!-- ci:else -->")
+(def marker-close "<!-- ci:endif -->")
+
+;; -- what a forge looks like on disk ---------------------------------------
+
+(def dirs
+  "The workflow directory each place keeps its live workflows in. The DIRECTORY
+  is one axis; which release template to render is another (see `publish-kind`
+  in bb-build.ci.knobs) and the release mode a third (see `release-mode`).
+  Keeping them apart is what lets a repo whose live workflows are under .github
+  release with the Gitea rolling model, which is hive-knowledge's shape."
+  {:github ".github/workflows"
+   :gitea  ".gitea/workflows"})
+
+(def publish-forge
+  "Which release template a --forge shorthand selects. `--forge` is only a
+  convenience: it names the directory AND the publish family at once, and
+  either half can be overridden with --dir or --publish. The direction is
+  forge -> publish, NOT the reverse."
+  {:github :clojars
+   :gitea  :gitea})
+
+(def templates
+  "Managed file id to the template resource family. :release resolves through
+  the repo's publish kind and release mode; :staging-gate is one file, shared
+  by both forges."
+  {:staging-gate {:name "staging-gate.yml"
+                  :resource "bb_build/templates/staging-gate.yml"}
+   :release      {:name "release.yml"
+                  :clojars  "bb_build/templates/release-clojars.yml"
+                  :gitea    {:pinned  "bb_build/templates/release-gitea.yml"
+                             :rolling "bb_build/templates/release-gitea-rolling.yml"}}})
 
 (def action-floors
   "The lowest action major a hive workflow may pin, by action. The templates
@@ -43,7 +72,7 @@
    "softprops/action-gh-release" 3
    "DeLaGuardo/setup-clojure"    13})
 
-;; ── pure: rendering ─────────────────────────────────────────────────────────
+;; -- pure: rendering --------------------------------------------------------
 
 (defn- strip-trailing-newlines [s]
   (loop [s s]
@@ -51,16 +80,99 @@
       (recur (subs s 0 (dec (count s))))
       s)))
 
-(defn render
-  "The bytes a managed workflow is written with, given its template text. Pure.
-  A template carries no per-repo substitution, so this only normalises line
-  endings and the trailing newline: every repo gets a byte-identical copy."
+(defn render-plain
+  "The bytes a managed workflow is written with when the repo has no :ci key.
+  Pure. Only normalises line endings and the trailing newline, so every repo
+  gets a byte-identical copy."
   [template-text]
   (-> template-text
       (str/replace "\r\n" "\n")
       (str/replace "\r" "\n")
       strip-trailing-newlines
       (str "\n")))
+
+(defn- marker-condition
+  "The condition a marker line names, as a keyword, or nil when the line is
+  not a marker. `<!-- ci:if :changelog -->` gives :changelog. Pure."
+  [line]
+  (let [t (str/trim line)]
+    (when (str/starts-with? t marker-open)
+      (let [rest-line (str/trim (subs t (count marker-open)))]
+        (when-let [i (str/index-of rest-line "-->")]
+          (let [body (str/trim (subs rest-line 0 i))]
+            (when (str/starts-with? body ":")
+              (keyword (subs body 1)))))))))
+
+(defn- interpolate
+  "Substitute `{{token}}` occurrences in `text` from the token map. An unknown
+  token is left as written, so a template typo is visible in the diff rather
+  than silently emptied. Pure."
+  [text tokens]
+  (reduce (fn [acc [k v]]
+            (str/replace acc (str "{{" (name k) "}}") (str v)))
+          text
+          (sort-by (comp name key) tokens)))
+
+(defn parse-template
+  "Split a template into lines tagged with the guards around them. Answers
+  [{:line l :stack [{:cond kw :branch :then|:else} ...]} ...]: the stack is the
+  enclosing blocks, outermost first, empty outside every block. A marker line
+  is never emitted. Pure."
+  [template-text]
+  (let [lines (str/split-lines (str/replace template-text "\r\n" "\n"))]
+    (loop [ls lines
+           stack []
+           acc []]
+      (if-let [line (first ls)]
+        (let [t (str/trim line)]
+          (cond
+            (marker-condition line)
+            (recur (rest ls)
+                   (conj stack {:cond (marker-condition line) :branch :then})
+                   acc)
+
+            (= t marker-else)
+            (recur (rest ls)
+                   (if (seq stack)
+                     (conj (pop stack) (assoc (peek stack) :branch :else))
+                     stack)
+                   acc)
+
+            (= t marker-close)
+            (recur (rest ls) (if (seq stack) (pop stack) stack) acc)
+
+            :else
+            (recur (rest ls) stack (conj acc {:line line :stack (vec stack)}))))
+        acc))))
+
+(defn- line-kept?
+  "Whether a parsed line survives its guards, given the conditions in force.
+  Every enclosing :then block needs its condition present; every :else needs it
+  absent. Pure."
+  [conditions-in-force {:keys [stack]}]
+  (every? (fn [{:keys [cond branch]}]
+            (if (= branch :else)
+              (not (contains? conditions-in-force cond))
+              (contains? conditions-in-force cond)))
+          stack))
+
+(defn render-with
+  "The bytes a managed workflow is written with for a repo whose :ci map and
+  facts are `settings`. Pure: a template plus a settings map, nothing read.
+
+  A repo with no :ci key and no derived condition gets exactly `render-plain`,
+  because every block is dropped and every token interpolates to its default."
+  [template-text {:keys [conditions tokens]}]
+  (let [kept (for [{:keys [line] :as parsed} (parse-template template-text)
+                   :when (line-kept? conditions parsed)]
+               (interpolate line tokens))]
+    (render-plain (str/join "\n" kept))))
+
+(defn render
+  "The bytes a managed workflow is written with. Pure. One argument is the
+  no-knob case: a template carrying no condition renders to itself."
+  ([template-text] (render-plain template-text))
+  ([template-text settings] (render-with template-text settings)))
 
 (defn sha256
   "Lower-case hex SHA-256 of a string's UTF-8 bytes. Pure."
@@ -69,7 +181,7 @@
     (apply str (map #(format "%02x" %)
                     (.digest d (.getBytes ^String s "UTF-8"))))))
 
-;; ── pure: parsing the action pins out of a workflow ─────────────────────────
+;; -- pure: parsing the action pins out of a workflow -----------------------
 
 (defn- split-once
   "Split `s` at its first `delim` (a one-character string). Pure. [before
@@ -89,10 +201,7 @@
         (recur (subs s 1) parts (str cur c)))
       (if (seq cur) (conj parts cur) parts))))
 
-(defn- tokens
-  "The non-blank tokens of `s`. Pure."
-  [s]
-  (remove str/blank? (split-spaces s)))
+(defn- tokens [s] (remove str/blank? (split-spaces s)))
 
 (defn- uses-value
   "The value of a `uses:` line (`- uses: x` or `uses: x`), trimmed, or nil."
@@ -108,7 +217,7 @@
   nil for a ref with no leading number (a SHA, a docker ref, a local path).
   Pure."
   [ref]
-  (let [head   (first (split-once ref ".")) ; nil when ref has no dot
+  (let [head   (first (split-once ref "."))
         head   (or head ref)
         digits (if (str/starts-with? (str/lower-case head) "v")
                  (subs head 1)
@@ -116,8 +225,8 @@
     (and (seq digits) (parse-long digits))))
 
 (defn action-ref
-  "Parse one `uses:` value into {:action \"owner/name\" :major n}, or nil when it
-  is not a pinned owner/name action. Pure: splits on whitespace, @ and . only."
+  "Parse one `uses:` value into {:action \"owner/name\" :major n}, or nil when
+  it is not a pinned owner/name action. Pure: splits on whitespace, @ and . only."
   [value]
   (when (and (seq value) (not (str/includes? value "://")))
     (when-let [[action ref] (split-once (first (tokens value)) "@")]
@@ -138,7 +247,7 @@
           {}
           (str/split-lines (or workflow-text ""))))
 
-;; ── pure: drift ─────────────────────────────────────────────────────────────
+;; -- pure: drift ----------------------------------------------------------
 
 (defn floors-for
   "The action floors in force: `action-floors`, raised by whatever the given
@@ -184,7 +293,7 @@
     :major   (str path ": " action " is pinned at v" found
                   ", the template pins v" wanted)))
 
-;; ── pure: unified diff ─────────────────────────────────────────────────────
+;; -- pure: unified diff ---------------------------------------------------
 
 (defn- lcs-table
   "Longest-common-subsequence lengths for two line vectors, keyed [i j] over
@@ -266,51 +375,12 @@
                                   (str (case op :eq " " :del "-" :add "+")
                                        line "\n"))))))))))
 
-;; ── templates off the classpath ─────────────────────────────────────────
+;; -- templates off the classpath ------------------------------------------
 
 (defn- read-resource [path]
   (if-let [r (io/resource path)]
     (slurp r)
     (throw (ex-info (str "template not found on classpath: " path) {:path path}))))
-
-(defn template-resources
-  "Managed file name -> classpath resource, for `forge` in release `mode`.
-  Pure. A forge whose release template is fixed (:github) ignores `mode`; on
-  Gitea it picks the pinned or the rolling template, and an unknown mode is
-  refused rather than silently rendered as the other one."
-  [forge mode]
-  (let [spec (or (get forges forge)
-                 (throw (ex-info (str "unknown forge: " forge)
-                                 {:forge forge :known (vec (keys forges))})))]
-    (if-let [release (:release-templates spec)]
-      (merge (:templates spec)
-             {"release.yml" (or (get release mode)
-                                (throw (ex-info (str "unknown release mode: " mode)
-                                                {:forge forge :mode mode
-                                                 :known (vec (keys release))})))})
-      (:templates spec))))
-
-(defn rendered-templates
-  "Managed file name -> rendered text, for `forge` in release `mode` (default
-  :pinned). Reads the classpath templates; `render` itself is pure."
-  ([forge] (rendered-templates forge :pinned))
-  ([forge mode]
-   (into {}
-         (for [[name resource] (template-resources forge mode)]
-           [name (render (read-resource resource))]))))
-
-;; ── the thin boundary: filesystem only below here ─────────────────────────
-
-(defn detect-forge
-  "The forge a repo's workflow directory shows: gitea when it has
-  .gitea/workflows and no .github/workflows, else github."
-  [repo]
-  (if (and (fs/directory? (fs/path repo ".gitea" "workflows"))
-           (not (fs/directory? (fs/path repo ".github" "workflows"))))
-    :gitea
-    :github))
-
-(defn workflow-dir [repo forge] (fs/path repo (get-in forges [forge :dir])))
 
 (defn release-mode
   "The release model a repo is on, read from whether ./VERSION is tracked.
@@ -319,6 +389,81 @@
   the file is what build.clj reads at release time."
   [repo]
   (if (fs/regular-file? (fs/path repo "VERSION")) :pinned :rolling))
+
+(defn- release-resource
+  "The release template resource for a publish kind and release mode. Pure. A
+  Clojars repo has one template, so its mode is irrelevant; a Gitea publish has
+  a pinned and a rolling template and an unknown mode is refused rather than
+  silently rendered as the other one."
+  [publish mode]
+  (let [r (get-in templates [:release publish])]
+    (cond
+      (string? r) r
+      (map? r)    (or (get r mode)
+                      (throw (ex-info (str "unknown release mode: " mode)
+                                      {:publish publish :mode mode
+                                       :known (vec (keys r))})))
+      :else       (throw (ex-info (str "unknown publish kind: " publish)
+                                  {:publish publish :known [:clojars :gitea]})))))
+
+(defn template-resources
+  "Managed file id -> classpath resource, for a repo whose publish kind is
+  `publish` in release `mode`. Pure. :staging-gate is always present; :release
+  is ABSENT (not nil) when the repo publishes nothing, so no nil ever reaches
+  the classpath reader."
+  [publish mode]
+  (cond-> {:staging-gate (get-in templates [:staging-gate :resource])}
+    (not= :none publish) (assoc :release (release-resource publish mode))))
+
+(defn managed-names
+  "Managed file id -> the file name it is written as. Pure."
+  [publish]
+  (cond-> {:staging-gate (get-in templates [:staging-gate :name])}
+    (not= :none publish) (assoc :release (get-in templates [:release :name]))))
+
+(defn rendered-templates
+  "Managed file name -> rendered text for a repo whose :ci map is `ci-facts`, or
+  the no-knob case when called with just a publish kind and mode.
+
+  Answers a vector in the map's own key order? No: a map, keyed by file name,
+  exactly as ci:drift compares it.
+
+  Arguments:
+    [publish mode]                  the pure no-knob render (tests, tooling)
+    [publish mode ci facts]         a repo with knobs and derived facts
+
+  `ci` is validated first: an unknown key or a version-shaped value is refused
+  rather than silently ignored, because a knob that does not apply is a step
+  the repo thought it had."
+  ([publish mode] (rendered-templates publish mode nil nil))
+  ([publish mode ci facts]
+   (when (:managed ci)
+     (throw (ex-info ":managed is not a render input; filter the ids first"
+                     {:managed (:managed ci)})))
+   (let [v (knobs/validate ci)]
+     (when-not (:ok? v)
+       (throw (ex-info (str "invalid :ci in version.edn: " (str/join "; " (:errors v)))
+                       {:errors (:errors v)})))
+     (let [ci (or (:ci v) {})]
+       (into {}
+             (for [[id resource] (template-resources publish mode)
+                   :let [name (get (managed-names publish) id)]]
+               [name (render-with (read-resource resource)
+                                  (knobs/settings ci facts id))]))))))
+
+;; -- the thin boundary: filesystem only below here -------------------------
+
+(defn detect-dir-forge
+  "The directory forge a repo's workflow directory shows: gitea when it has
+  .gitea/workflows and no .github/workflows, else github. This is the DIRECTORY
+  only; it says nothing about which release template applies."
+  [repo]
+  (if (and (fs/directory? (fs/path repo (dirs :gitea)))
+           (not (fs/directory? (fs/path repo (dirs :github)))))
+    :gitea
+    :github))
+
+(defn workflow-dir [repo forge] (fs/path repo (get dirs forge)))
 
 (defn- workflow-file? [f]
   (let [n (str (fs/file-name f))]
@@ -335,25 +480,94 @@
                  [(str (fs/file-name f)) (slurp (str f))]))
       {})))
 
+(defn repo-ci
+  "The :ci map a repo carries in its version.edn ({} when it has none)."
+  [repo]
+  (let [f (fs/path repo "version.edn")]
+    (when (fs/regular-file? f)
+      (:ci (try (clojure.edn/read-string (slurp (str f)))
+                (catch Exception _ nil))))))
+
 (def ^:private cli-spec
-  {:forge {:desc "forge: github | gitea (default: detected from the repo)" :coerce :keyword}
-   :mode  {:desc "release mode: pinned | rolling (default: detected from VERSION)" :coerce :keyword}
-   :write {:desc "write the rendered files (default: print a diff only)" :coerce :boolean}
-   :help  {:desc "show this help" :coerce :boolean}})
+  ;; The directory flag is spelled --wf-dir, never --dir: babashka.process owns
+  ;; :dir for the subprocess cwd, and a caller shelling out to `bb ci:sync`
+  ;; would silently move both the repo and the cwd with one flag.
+  {:forge  {:desc "shorthand: github | gitea (sets the workflow directory AND the release template)"
+            :coerce :keyword}
+   :wf-dir {:desc "which workflow directory holds the live workflows: github | gitea"
+            :coerce :keyword}
+   :publish {:desc "release template: clojars | gitea | none (default: version.edn :publish)"
+             :coerce :keyword}
+   :mode   {:desc "release mode: pinned | rolling (default: from a tracked VERSION)"
+            :coerce :keyword}
+   :write  {:desc "write the rendered files (default: print a diff only)" :coerce :boolean}
+   :help   {:desc "show this help" :coerce :boolean}})
 
 (defn- parse-target [argv]
   (let [{:keys [args opts]} (cli/parse-args (vec argv) {:spec cli-spec})]
     (assoc opts :repo (first args))))
 
-(defn- target-forge-mode
-  "[forge mode] for a parsed argv: the given or detected forge, and the release
-  mode it will render. Only Gitea has two release templates, so a GitHub target
-  reports :pinned and reads no VERSION."
-  [repo {:keys [forge mode]}]
-  (let [forge (or forge (detect-forge repo))]
-    [forge (if (:release-templates (get forges forge))
-             (or mode (release-mode repo))
-             :pinned)]))
+(defn plan-target
+  "Resolve the three independent axes for a repo, and say which managed file
+  ids the repo lets us touch.
+
+  The axes:
+    :dir      where the live workflows are (.github or .gitea)
+    :publish  which release template to render (:clojars, :gitea or :none)
+    :mode     :pinned or :rolling
+
+  `--forge` is a SHORTHAND that sets :dir and :publish together, which is the
+  common case; an explicit --dir or --publish overrides the half it names, so
+  the pair can be split. Everything unspecified is derived from the repo: the
+  directory from which workflow dir exists, :publish from version.edn, :mode
+  from a tracked VERSION.
+
+  `:managed` comes from the repo's :ci map and is an ALLOW-LIST of ids: absent
+  means every id the repo's publish kind renders."
+  [repo {:keys [forge wf-dir publish mode]}]
+  (let [facts     (knobs/repo-facts repo)
+        ;; An invalid :ci map is THROWN, never quietly dropped: a knob that
+        ;; does not apply is a step the repo believes it already has.
+        known     (knobs/validate (repo-ci repo))
+        _         (when-not (:ok? known)
+                    (throw (ex-info (str "invalid :ci in version.edn: "
+                                         (str/join "; " (:errors known)))
+                                    {:errors (:errors known)})))
+        ci        (or (:ci known) {})
+        ;; --forge names both halves; --wf-dir and --publish each override theirs.
+        forge-dir (when forge (if (= :gitea forge) :gitea :github))
+        row-dir   (or wf-dir forge-dir (detect-dir-forge repo))
+        pub       (or publish (get publish-forge forge) (:publish facts) :clojars)
+        mode      (or mode (release-mode repo))
+        all-ids   (keys (template-resources pub mode))
+        names     (managed-names pub)
+        allow     (:managed ci)]
+    {:dir       row-dir
+     :publish   pub
+     :mode      mode
+     :facts     facts
+     :ci        ci
+     :manifest  (into {}
+                      (for [id all-ids
+                            :when (or (nil? allow) (contains? allow id))]
+                        [id (get names id)]))
+     :unmanaged (if allow (vec (remove allow all-ids)) [])}))
+
+(defn rendered-for
+  "Managed file name -> rendered text for a resolved plan."
+  [{:keys [publish mode ci facts manifest]}]
+  (let [ci (dissoc ci :managed)
+        v  (knobs/validate ci)]
+    (when-not (:ok? v)
+      (throw (ex-info (str "invalid :ci in version.edn: " (str/join "; " (:errors v)))
+                      {:errors (:errors v)})))
+    (let [ci (:ci v)
+          all (rendered-templates publish mode ci facts)]
+      ;; Filter to the managed allow-list, keeping the render itself a pure
+      ;; function of (template, :ci, facts).
+      (into {} (for [[name text] all
+                     :when (some #(= name %) (vals manifest))]
+                 [name text])))))
 
 (defn- ok-dir? [repo]
   (if (fs/directory? repo)
@@ -361,57 +575,68 @@
     (do (println (str "error: not a directory: " repo))
         (System/exit 2))))
 
+(defn- describe-plan [{:keys [dir publish mode unmanaged]}]
+  (str (name dir) ", " (name publish) ", " (name mode)
+       (when (seq unmanaged)
+         (str "; unmanaged: " (str/join "," (map name unmanaged))))))
+
 (defn sync-task
-  "ci:sync <repo-dir> [--forge github|gitea] [--mode pinned|rolling] [--write]:
-  render each managed template into the repo's workflow directory, printing a
-  unified diff. The release template follows the repo's release model (a
-  tracked VERSION is pinned, its absence rolling) unless --mode overrides it.
-  Writes only with --write, and only managed files."
+  "ci:sync <repo-dir> [--dir github|gitea] [--publish clojars|gitea|none]
+  [--mode pinned|rolling] [--forge github|gitea] [--write]:
+
+  Render each managed template into the repo's workflow directory, printing a
+  unified diff. The three axes are resolved independently: the directory from
+  where the live workflows are, the release template from version.edn :publish,
+  the release mode from a tracked VERSION. --forge is a shorthand that sets the
+  directory and the release template together. Writes only with --write, and
+  only the files the repo's :ci :managed allow-list names."
   [argv]
   (let [{:keys [repo write help]} (parse-target argv)]
     (when (or help (nil? repo))
-      (println "usage: bb ci:sync <repo-dir> [--forge github|gitea] [--mode pinned|rolling] [--write]")
+      (println "usage: bb ci:sync <repo-dir> [--dir github|gitea] [--publish clojars|gitea|none] [--mode pinned|rolling] [--forge github|gitea] [--write]")
       (System/exit (if (nil? repo) 2 0)))
     (ok-dir? repo)
-    (let [[forge mode] (target-forge-mode repo (parse-target argv))
-          dir      (workflow-dir repo forge)
-          actual   (read-workflows repo forge)
-          expected (rendered-templates forge mode)
+    (let [plan     (plan-target repo (parse-target argv))
+          {:keys [dir]} plan
+          wf-dir   (workflow-dir repo dir)
+          actual   (read-workflows repo dir)
+          expected (rendered-for plan)
           findings (drift-findings expected actual)
           copies   (filterv #(#{:missing :differs} (:kind %)) findings)]
       (if (empty? copies)
-        (println (str "ci:sync: " repo " (" (name forge) ", " (name mode) "): all "
+        (println (str "ci:sync: " repo " (" (describe-plan plan) "): all "
                       (count expected) " managed workflows already match their templates"))
         (let [diffs (into (sorted-map)
                           (for [{:keys [path kind]} copies]
                             [path (unified-diff path
                                                 (if (= :missing kind) "" (get actual path ""))
                                                 (get expected path))]))]
-          (println (str "ci:sync: " repo " (" (name forge) ", " (name mode) "): "
+          (println (str "ci:sync: " repo " (" (describe-plan plan) "): "
                         (count diffs) " managed file(s) to render"))
           (doseq [[_ diff] diffs] (print diff))
           (if write
-            (do (fs/create-dirs dir)
+            (do (fs/create-dirs wf-dir)
                 (doseq [[path _] diffs]
-                  (spit (str (fs/path dir path)) (get expected path))
-                  (println (str "ci:sync: wrote " (fs/path dir path)))))
+                  (spit (str (fs/path wf-dir path)) (get expected path))
+                  (println (str "ci:sync: wrote " (fs/path wf-dir path)))))
             (println (str "ci:sync: " (count diffs)
                           " file(s) would change; re-run with --write to apply"))))))))
 
 (defn drift-task
-  "ci:drift <repo-dir> [--forge github|gitea] [--mode pinned|rolling]: print one
-  line per finding and exit non-zero when the repo has drifted from the
-  templates. Compares against the release template the repo's own release
-  model selects, so a rolling repo is judged against the rolling one."
+  "ci:drift <repo-dir> [--dir github|gitea] [--publish clojars|gitea|none]
+  [--mode pinned|rolling] [--forge github|gitea]: print one line per finding
+  and exit non-zero when the repo has drifted from the templates. Renders the
+  repo's own :ci map and derived facts, so a repo with knobs is compared
+  against the copy it should hold, not against a bare template."
   [argv]
   (let [{:keys [repo help]} (parse-target argv)]
     (when (or help (nil? repo))
-      (println "usage: bb ci:drift <repo-dir> [--forge github|gitea] [--mode pinned|rolling]")
+      (println "usage: bb ci:drift <repo-dir> [--dir github|gitea] [--publish clojars|gitea|none] [--mode pinned|rolling] [--forge github|gitea]")
       (System/exit (if (nil? repo) 2 0)))
     (ok-dir? repo)
-    (let [[forge mode] (target-forge-mode repo (parse-target argv))
-          findings (drift-findings (rendered-templates forge mode) (read-workflows repo forge))]
+    (let [plan     (plan-target repo (parse-target argv))
+          findings (drift-findings (rendered-for plan) (read-workflows repo (:dir plan)))]
       (if (empty? findings)
-        (println (str "ci:drift: " repo " (" (name forge) ", " (name mode) "): clean"))
+        (println (str "ci:drift: " repo " (" (describe-plan plan) "): clean"))
         (do (doseq [x findings] (println (finding-line x)))
             (System/exit 1))))))

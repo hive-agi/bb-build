@@ -33,6 +33,9 @@ on:
       # exercised by the very push that makes it, instead of lying dormant
       # until the next unrelated src commit.
       - '.gitea/workflows/**'
+<!-- ci:if :release-paths -->
+{{release-paths}}
+<!-- ci:endif -->
   workflow_dispatch:
 
 concurrency:
@@ -53,6 +56,18 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0   # patch = git count of revs, so the whole history
+<!-- ci:if :apt -->
+
+      # The system binaries the suite shells out to. Without them, a suite that
+      # drives them skips its own cases instead of failing, so this step is a
+      # coverage gate rather than a convenience.
+      - name: Install the apt packages the suite drives
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends{{apt}}
+{{fd-symlink}}
+<!-- ci:endif -->
 
       - name: Setup Java
         uses: actions/setup-java@v6
@@ -112,17 +127,23 @@ jobs:
             </servers>
           </settings>
           EOF
+<!-- ci:if :extra-steps -->
 
-      # Licence gate, guarded on the :build alias: LICENSE, version.edn
-      # :license and the src SPDX headers must agree, and a published pom can
-      # never be retracted, so drift has to stop the run. Skips on a repo whose
-      # deps.edn declares no :build alias to run it with.
+{{extra-steps}}
+<!-- ci:endif -->
+
+      # Licence gate, guarded on the :build alias AND the build.clj it resolves
+      # to: LICENSE, version.edn :license and the src SPDX headers must agree,
+      # and a published pom can never be retracted, so drift has to stop the
+      # run. A repo can declare the alias and ship no script, and then
+      # `clojure -T:build` dies with "Namespace could not be found on classpath:
+      # build", so the step skips instead of failing on a build that is absent.
       - name: Verify licence
         run: |
           set -euo pipefail
-          has_build=$(clojure -M -e '(print (if (get-in (clojure.edn/read-string (slurp "deps.edn")) [:aliases :build]) "yes" "no"))')
+          has_build=$(clojure -M -e '(let [d (clojure.edn/read-string (slurp "deps.edn"))] (print (if (and (get-in d [:aliases :build]) (.exists (java.io.File. "build.clj"))) "yes" "no")))')
           if [ "$has_build" != "yes" ]; then
-            echo "no :build alias in deps.edn; skipping"
+            echo "no :build alias resolving to a build.clj; skipping"
             exit 0
           fi
           out=$(clojure -T:build verify-license :strict true 2>&1) || { printf '%s\n' "$out"; exit 1; }
@@ -137,7 +158,7 @@ jobs:
       - name: Test
         run: |
           if [ -d test ]; then
-            clojure -M:test
+            clojure -M:test{{test-args}}
           else
             echo "no test/ directory — nothing to gate on"
           fi
