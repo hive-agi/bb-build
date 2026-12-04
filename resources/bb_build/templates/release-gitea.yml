@@ -143,17 +143,9 @@ jobs:
       # stop the run rather than scroll past as a warning. `:strict true` throws
       # on hive-build >= the release that added it; the grep keeps an older
       # pinned hive-build (which ignores :strict and only warns) failing too.
-      # Guarded on BOTH the :build alias and the build.clj it resolves to: a
-      # repo can declare the alias and ship no script, and then `clojure
-      # -T:build` dies with "Namespace could not be found on classpath: build".
       - name: Verify licence
         run: |
           set -euo pipefail
-          has_build=$(clojure -M -e '(let [d (clojure.edn/read-string (slurp "deps.edn"))] (print (if (and (get-in d [:aliases :build]) (.exists (java.io.File. "build.clj"))) "yes" "no")))')
-          if [ "$has_build" != "yes" ]; then
-            echo "no :build alias resolving to a build.clj; skipping"
-            exit 0
-          fi
           out=$(clojure -T:build verify-license :strict true 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           if printf '%s\n' "$out" | grep -q 'WARNING: license inconsistency'; then

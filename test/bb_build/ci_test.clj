@@ -257,23 +257,14 @@
                                               (knobs/settings {:release-steps [step]} {} :staging-gate))
                               "Setup protoc"))))))
 
-(deftest the-licence-gate-skips-a-repo-with-no-build-clj
-  ;; hive-self-steer declared a :build alias and shipped no build.clj, so
-  ;; `clojure -T:build` died with "Namespace could not be found on classpath:
-  ;; build". The guard must test the file as well as the alias, in EVERY
-  ;; template that renders the gate.
+(deftest the-licence-gate-does-not-require-a-build-clj
   (doseq [name ["staging-gate.yml" "release-clojars.yml"
                 "release-gitea.yml" "release-gitea-rolling.yml"]]
     (testing name
       (let [out (ci/render-with (template-text name) (knobs/settings {} {} :release))]
-        (is (str/includes? out "(.exists (java.io.File. \"build.clj\"))")
-            "the guard reads build.clj")
-        (is (str/includes? out "no :build alias resolving to a build.clj; skipping")))))
-  (testing "the derived fact is the file, not the alias"
-    (let [dir (fixture ".github/workflows" {})]
-      (is (false? (:build-file? (knobs/repo-facts dir))))
-      (spit (str (fs/path dir "build.clj")) "(ns build)\n")
-      (is (true? (:build-file? (knobs/repo-facts dir)))))))
+        (is (str/includes? out "clojure -T:build verify-license :strict true"))
+        (is (not (str/includes? out "build.clj"))
+            "a :build alias with :ns-default hive-build.api has no build.clj")))))
 
 ;; ── the forge axes are independent ─────────────────────────────────────────
 
@@ -314,8 +305,8 @@
       (let [plan (ci/plan-target dir {:forge :github :publish :gitea})]
         (is (= :github (:dir plan)))
         (is (= :gitea (:publish plan)))))
-    (testing "and --dir overrides the directory half"
-      (let [plan (ci/plan-target dir {:forge :github :dir :gitea})]
+    (testing "and --wf-dir overrides the directory half"
+      (let [plan (ci/plan-target dir {:forge :github :wf-dir :gitea})]
         (is (= :gitea (:dir plan)))
         (is (= :clojars (:publish plan)))))))
 

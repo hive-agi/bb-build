@@ -517,7 +517,7 @@
     :mode     :pinned or :rolling
 
   `--forge` is a SHORTHAND that sets :dir and :publish together, which is the
-  common case; an explicit --dir or --publish overrides the half it names, so
+  common case; an explicit --wf-dir or --publish overrides the half it names, so
   the pair can be split. Everything unspecified is derived from the repo: the
   directory from which workflow dir exists, :publish from version.edn, :mode
   from a tracked VERSION.
@@ -581,7 +581,7 @@
          (str "; unmanaged: " (str/join "," (map name unmanaged))))))
 
 (defn sync-task
-  "ci:sync <repo-dir> [--dir github|gitea] [--publish clojars|gitea|none]
+  "ci:sync <repo-dir> [--wf-dir github|gitea] [--publish clojars|gitea|none]
   [--mode pinned|rolling] [--forge github|gitea] [--write]:
 
   Render each managed template into the repo's workflow directory, printing a
@@ -593,7 +593,7 @@
   [argv]
   (let [{:keys [repo write help]} (parse-target argv)]
     (when (or help (nil? repo))
-      (println "usage: bb ci:sync <repo-dir> [--dir github|gitea] [--publish clojars|gitea|none] [--mode pinned|rolling] [--forge github|gitea] [--write]")
+      (println "usage: bb ci:sync <repo-dir> [--wf-dir github|gitea] [--publish clojars|gitea|none] [--mode pinned|rolling] [--forge github|gitea] [--write]")
       (System/exit (if (nil? repo) 2 0)))
     (ok-dir? repo)
     (let [plan     (plan-target repo (parse-target argv))
@@ -623,7 +623,7 @@
                           " file(s) would change; re-run with --write to apply"))))))))
 
 (defn drift-task
-  "ci:drift <repo-dir> [--dir github|gitea] [--publish clojars|gitea|none]
+  "ci:drift <repo-dir> [--wf-dir github|gitea] [--publish clojars|gitea|none]
   [--mode pinned|rolling] [--forge github|gitea]: print one line per finding
   and exit non-zero when the repo has drifted from the templates. Renders the
   repo's own :ci map and derived facts, so a repo with knobs is compared
@@ -631,7 +631,7 @@
   [argv]
   (let [{:keys [repo help]} (parse-target argv)]
     (when (or help (nil? repo))
-      (println "usage: bb ci:drift <repo-dir> [--dir github|gitea] [--publish clojars|gitea|none] [--mode pinned|rolling] [--forge github|gitea]")
+      (println "usage: bb ci:drift <repo-dir> [--wf-dir github|gitea] [--publish clojars|gitea|none] [--mode pinned|rolling] [--forge github|gitea]")
       (System/exit (if (nil? repo) 2 0)))
     (ok-dir? repo)
     (let [plan     (plan-target repo (parse-target argv))

@@ -132,18 +132,16 @@ jobs:
 {{extra-steps}}
 <!-- ci:endif -->
 
-      # Licence gate, guarded on the :build alias AND the build.clj it resolves
-      # to: LICENSE, version.edn :license and the src SPDX headers must agree,
-      # and a published pom can never be retracted, so drift has to stop the
-      # run. A repo can declare the alias and ship no script, and then
-      # `clojure -T:build` dies with "Namespace could not be found on classpath:
-      # build", so the step skips instead of failing on a build that is absent.
+      # Licence gate, guarded on the :build alias: LICENSE, version.edn
+      # :license and the src SPDX headers must agree, and a published pom can
+      # never be retracted, so drift has to stop the run. Skips on a repo whose
+      # deps.edn declares no :build alias to run it with.
       - name: Verify licence
         run: |
           set -euo pipefail
-          has_build=$(clojure -M -e '(let [d (clojure.edn/read-string (slurp "deps.edn"))] (print (if (and (get-in d [:aliases :build]) (.exists (java.io.File. "build.clj"))) "yes" "no")))')
+          has_build=$(clojure -M -e '(print (if (get-in (clojure.edn/read-string (slurp "deps.edn")) [:aliases :build]) "yes" "no"))')
           if [ "$has_build" != "yes" ]; then
-            echo "no :build alias resolving to a build.clj; skipping"
+            echo "no :build alias in deps.edn; skipping"
             exit 0
           fi
           out=$(clojure -T:build verify-license :strict true 2>&1) || { printf '%s\n' "$out"; exit 1; }

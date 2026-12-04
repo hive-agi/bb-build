@@ -181,9 +181,6 @@
   :changelog?      the repo keeps a CHANGELOG.md (the hive build's `changelog`
                    task regenerates that file, so keeping it IS the signal),
                    or its own build.clj names the task
-  :build-file?     deps.edn's :build alias is only runnable when build.clj is
-                   there to resolve `clojure -T:build`; a repo can declare the
-                   alias and ship no script (hive-self-steer did)
   :github-dir? / :gitea-dir?  which workflow directory is live"
   [repo]
   (let [version-edn (read-edn-file (fs/path repo "version.edn"))
@@ -193,7 +190,6 @@
      :changelog?    (or (fs/regular-file? (fs/path repo "CHANGELOG.md"))
                         (build-defines-changelog?
                          (when (fs/regular-file? build) (slurp (str build)))))
-     :build-file?   (fs/regular-file? build)
      :github-dir?   (fs/directory? (fs/path repo ".github" "workflows"))
      :gitea-dir?    (fs/directory? (fs/path repo ".gitea" "workflows"))}))
 
