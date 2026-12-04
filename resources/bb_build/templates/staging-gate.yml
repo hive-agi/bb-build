@@ -154,14 +154,22 @@ jobs:
           mode=$(clojure -M -e '(let [a (get-in (clojure.edn/read-string (slurp "deps.edn")) [:aliases :test])] (print (cond (:main-opts a) "main" (:exec-fn a) "exec" a "paths" :else "none")))')
           case "$mode" in
             main) clojure -M:test{{test-args}} ;;
+<!-- ci:if :test-args -->
+            exec) echo "version.edn :ci :test args are -M words; the :test alias is an exec fn"; exit 1 ;;
+<!-- ci:else -->
             exec) clojure -X:test ;;
+<!-- ci:endif -->
             paths) clojure -Sdeps '{:deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}}' -M:test -m cognitect.test-runner{{test-args}} ;;
             *)
               if [ -f bb.edn ] && grep -qF ' test' bb.edn; then
                 curl -fsSL -o /tmp/bb.tar.gz \
                   "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz"
                 sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
+<!-- ci:if :test-args -->
+                echo "bb test is not given version.edn :ci :test args"; exit 1
+<!-- ci:else -->
                 bb test
+<!-- ci:endif -->
               else
                 echo "no runnable :test alias or bb test task; declared classpath resolved"
               fi ;;

@@ -4,7 +4,8 @@
             [babashka.fs :as fs]
             [babashka.process :as p]
             [bb-build.ci :as ci]
-            [bb-build.ci.knobs :as knobs]))
+            [bb-build.ci.knobs :as knobs]
+            [clj-yaml.core :as yaml]))
 
 (def repo-root
   "The bb-build checkout the tests run in, so the real templates are exercised."
@@ -153,8 +154,10 @@
   (testing "a package name and a glob are not versions"
     (is (not (knobs/version-like? "fd-find")))
     (is (not (knobs/version-like? "synth/**")))
-    (is (knobs/version-like? "25"))
-    (is (knobs/version-like? "1.12.7.1681"))))
+    (is (knobs/version-like? "1.12.7.1681")))
+  (testing "a bare number is a count, not a version"
+    (is (not (knobs/version-like? "4")))
+    (is (:ok? (knobs/validate {:test {:args ["-n" "4"]}})))))
 
 ;; ── one fixture per knob, on and off ───────────────────────────────────────
 
@@ -194,17 +197,37 @@
                                        (knobs/settings {:changelog true} {} :release))
                        "clojure -T:build changelog"))))
 
-(deftest the-bump-level-knob-renders-the-dispatch-input-and-reads-it
-  (testing "off: patch-only, no inputs block"
-    (let [out (ci/render-with (template-text "release-clojars.yml")
-                              (knobs/settings {} {} :release))]
-      (is (not (str/includes? out "type: choice")))
-      (is (str/includes? out "run: clojure -T:build bump :level :patch"))))
-  (testing "on: the input is declared and the bump reads it"
+(defn- bump-level-arg
+  "The word after `bump :level` in a rendered release, with the dispatch
+  expression replaced by `input` the way the runner substitutes it."
+  [out input]
+  (let [line (first (filter #(str/includes? % "bump :level ") (str/split-lines out)))
+        word (subs line (+ (str/index-of line "bump :level ") (count "bump :level ")))]
+    (str/replace word "${{ inputs.level || 'patch' }}" (or input "patch"))))
+
+(deftest the-bump-level-knob-renders-a-keyword-hive-build-accepts
+  (testing "off: :patch"
+    (is (= :patch (read-string (bump-level-arg (ci/render-with (template-text "release-clojars.yml")
+                                                               (knobs/settings {} {} :release))
+                                               nil)))))
+  (testing "true: every dispatch choice reads back as a keyword hive-build accepts"
     (let [out (ci/render-with (template-text "release-clojars.yml")
                               (knobs/settings {:bump-level true} {} :release))]
       (is (str/includes? out "options: [patch, minor, major]"))
-      (is (str/includes? out "inputs.level || 'patch'")))))
+      (doseq [input [nil "patch" "minor" "major"]]
+        (is (contains? #{:patch :minor :major} (read-string (bump-level-arg out input))) input))))
+  (testing "a fixed level renders that keyword and no dispatch input"
+    (let [out (ci/render-with (template-text "release-gitea.yml")
+                              (knobs/settings {:bump-level :minor} {} :release))]
+      (is (= :minor (read-string (bump-level-arg out nil))))
+      (is (not (str/includes? out "type: choice")))))
+  (testing "any other value is refused, naming the repo and the value"
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci {:bump-level :huge}})
+      (let [e (try (ci/plan-target dir {}) nil (catch Exception e e))]
+        (is (some? e))
+        (is (str/includes? (ex-message e) (str dir)))
+        (is (str/includes? (ex-message e) ":huge"))))))
 
 (deftest the-apt-knob-installs-packages-and-derives-the-fd-symlink
   (testing "off: no apt step"
@@ -238,12 +261,16 @@
     (is (not (str/includes? (ci/render-with (template-text "staging-gate.yml")
                                             (knobs/settings {} {} :staging-gate))
                             "Loads under babashka"))))
-  (testing "on: the namespaces are required under bb"
-    (let [out (ci/render-with (template-text "staging-gate.yml")
-                              (knobs/settings {:babashka-load ["hive.a" "hive.b"]}
-                                              {} :staging-gate))]
-      (is (str/includes? out "Loads under babashka"))
-      (is (str/includes? out "(require 'hive.a' 'hive.b')")))))
+  (testing "on: the -e forms read back as a require of the named namespaces"
+    (let [out  (ci/render-with (template-text "staging-gate.yml")
+                               (knobs/settings {:babashka-load ["hive.a" "hive.b"]}
+                                               {} :staging-gate))
+          line (first (filter #(str/includes? % "bb -cp") (str/split-lines out)))
+          src  (subs line (+ 4 (str/index-of line "-e \"")) (str/last-index-of line "\""))
+          form (read-string src)]
+      (is (= '(require (quote hive.a) (quote hive.b)) form))))
+  (testing "a name that is not a namespace symbol is refused"
+    (is (not (:ok? (knobs/validate {:babashka-load ["hive.a\" x"]}))))))
 
 (deftest the-extra-steps-knob-carries-a-repo-specific-gate-step
   (let [step {:name "Setup protoc" :run "sudo apt-get install -y protobuf-compiler"}]
@@ -251,15 +278,29 @@
       (is (not (str/includes? (ci/render-with (template-text "staging-gate.yml")
                                               (knobs/settings {} {} :staging-gate))
                               "Setup protoc"))))
-    (testing "on: the step is rendered in the gate, at step indentation"
-      (let [out (ci/render-with (template-text "staging-gate.yml")
-                                (knobs/settings {:gate-steps [step]} {} :staging-gate))]
-        (is (str/includes? out "      - name: Setup protoc"))
-        (is (str/includes? out "          sudo apt-get install -y protobuf-compiler"))))
+    (testing "on: the step is rendered in the gate"
+      (let [steps (-> (ci/render-with (template-text "staging-gate.yml")
+                                      (knobs/settings {:gate-steps [step]} {} :staging-gate))
+                      yaml/parse-string :jobs vals first :steps)]
+        (is (some #(= {:name "Setup protoc" :run "sudo apt-get install -y protobuf-compiler\n"} %)
+                  steps))))
     (testing "and a release-only step does not appear in the gate"
       (is (not (str/includes? (ci/render-with (template-text "staging-gate.yml")
                                               (knobs/settings {:release-steps [step]} {} :staging-gate))
                               "Setup protoc"))))))
+
+(deftest an-extra-step-name-is-valid-yaml-whatever-it-holds
+  (let [names  ["E2E: run" "say \"hi\" and 'bye'" "- leading dash" "# hash" "*star &amp" "back\\slash" "tab\there"]
+        steps  (vec (map-indexed (fn [i n] {:name n :id (str "s" i ": x") :run "echo ok"}) names))]
+    (doseq [[tpl wf k] [["staging-gate.yml" :staging-gate :gate-steps]
+                        ["release-clojars.yml" :release :release-steps]
+                        ["release-gitea.yml" :release :release-steps]
+                        ["release-gitea-rolling.yml" :release :release-steps]]]
+      (testing tpl
+        (let [parsed (-> (ci/render-with (template-text tpl) (knobs/settings {k steps} {} wf))
+                         yaml/parse-string :jobs vals first :steps)]
+          (doseq [[i n] (map-indexed vector names)]
+            (is (some #(and (= n (:name %)) (= (str "s" i ": x") (:id %))) parsed) n)))))))
 
 (deftest the-licence-gate-does-not-require-a-build-clj
   (doseq [name ["staging-gate.yml" "release-clojars.yml"
@@ -383,6 +424,53 @@
     (is (= 1 (sh-exit "ci:drift" dir :dir ".")))
     (spit (str (fs/path dir "VERSION")) "0.1.0\n")
     (is (= 1 (sh-exit "ci:sync" dir :dir ".")))))
+
+(defn- plan-error [dir]
+  (try (ci/plan-target dir {}) nil (catch Exception e (ex-message e))))
+
+(deftest a-bad-knob-or-version-edn-is-an-error-naming-repo-key-and-value
+  (testing "an unknown knob key"
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci {:java-version "x"}})
+      (let [msg (plan-error dir)]
+        (is (str/includes? (str msg) (str dir)))
+        (is (str/includes? (str msg) ":java-version"))
+        (is (str/includes? (str msg) "\"x\"")))))
+  (testing "an unknown :publish value"
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojar})
+      (let [msg (plan-error dir)]
+        (is (str/includes? (str msg) (str dir)))
+        (is (str/includes? (str msg) ":publish"))
+        (is (str/includes? (str msg) ":clojar")))))
+  (testing "an unreadable version.edn"
+    (let [dir (fixture ".github/workflows" {})]
+      (spit (str (fs/path dir "version.edn")) "{:publish :clojars :ci {")
+      (let [msg (plan-error dir)]
+        (is (str/includes? (str msg) (str dir)))
+        (is (str/includes? (str msg) "version.edn"))))))
+
+(deftest a-knob-a-template-does-not-honour-is-refused-for-it
+  (testing "the rolling release has no bump and no changelog step"
+    (doseq [ci [{:bump-level true} {:bump-level :minor} {:changelog true}]]
+      (is (thrown-with-msg? Exception #"not honoured"
+                            (ci/rendered-templates :gitea :rolling ci {}))
+          (pr-str ci))))
+  (testing "every other knob is honoured by every template it applies to"
+    (let [ci {:test {:args ["-n" "4"]} :apt ["vim"] :babashka-load ["hive.a"]
+              :release-paths ["x/**"] :gate-steps [{:name "g" :run "true"}]
+              :release-steps [{:name "r" :run "true"}]}]
+      (doseq [[publish mode] [[:clojars :pinned] [:gitea :pinned] [:gitea :rolling]]]
+        (is (map? (ci/rendered-templates publish mode ci {}))))
+      (doseq [publish-mode [[:clojars :pinned] [:gitea :pinned]]]
+        (is (map? (apply ci/rendered-templates
+                         (conj publish-mode {:bump-level true :changelog true} {})))))))
+  (testing "the gate refuses test args when the :test alias is an exec fn or a bb task"
+    (let [out (ci/render-with (template-text "staging-gate.yml")
+                              (knobs/settings {:test {:args ["-n" "4"]}} {} :staging-gate))]
+      (is (str/includes? out "exec) echo \"version.edn :ci :test args"))
+      (is (not (str/includes? out "exec) clojure -X:test ;;")))
+      (is (str/includes? out "bb test is not given version.edn :ci :test args")))))
 
 (deftest sync-without-write-changes-nothing
   (let [dir (fixture ".github/workflows" {"staging-gate.yml" "name: stale\n"})

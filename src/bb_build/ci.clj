@@ -422,19 +422,15 @@
     (not= :none publish) (assoc :release (get-in templates [:release :name]))))
 
 (defn rendered-templates
-  "Managed file name -> rendered text for a repo whose :ci map is `ci-facts`, or
-  the no-knob case when called with just a publish kind and mode.
-
-  Answers a vector in the map's own key order? No: a map, keyed by file name,
-  exactly as ci:drift compares it.
+  "Managed file name -> rendered text, keyed by file name as ci:drift compares
+  it.
 
   Arguments:
-    [publish mode]                  the pure no-knob render (tests, tooling)
-    [publish mode ci facts]         a repo with knobs and derived facts
+    [publish mode]                  the no-knob render
+    [publish mode ci facts]         a repo with knobs and facts
 
-  `ci` is validated first: an unknown key or a version-shaped value is refused
-  rather than silently ignored, because a knob that does not apply is a step
-  the repo thought it had."
+  `ci` is validated first, and a knob a template has no marker or token for is
+  refused for that template."
   ([publish mode] (rendered-templates publish mode nil nil))
   ([publish mode ci facts]
    (when (:managed ci)
@@ -447,9 +443,16 @@
      (let [ci (or (:ci v) {})]
        (into {}
              (for [[id resource] (template-resources publish mode)
-                   :let [name (get (managed-names publish) id)]]
-               [name (render-with (read-resource resource)
-                                  (knobs/settings ci facts id))]))))))
+                   :let [name (get (managed-names publish) id)
+                         text (read-resource resource)
+                         bad  (knobs/unhonoured ci id text)]]
+               (if (seq bad)
+                 (throw (ex-info (str ":ci " (str/join ", " (map pr-str bad))
+                                      " not honoured by " (fs/file-name resource)
+                                      " (" (clojure.core/name publish) ", "
+                                      (clojure.core/name mode) ")")
+                                 {:knobs bad :template resource}))
+                 [name (render-with text (knobs/settings ci facts id))])))))))
 
 ;; -- the thin boundary: filesystem only below here -------------------------
 
@@ -481,12 +484,10 @@
       {})))
 
 (defn repo-ci
-  "The :ci map a repo carries in its version.edn ({} when it has none)."
+  "The :ci map a repo carries in its version.edn (nil when it has none). An
+  unreadable version.edn throws."
   [repo]
-  (let [f (fs/path repo "version.edn")]
-    (when (fs/regular-file? f)
-      (:ci (try (clojure.edn/read-string (slurp (str f)))
-                (catch Exception _ nil))))))
+  (:ci (knobs/read-version-edn repo)))
 
 (def ^:private cli-spec
   ;; The directory flag is spelled --wf-dir, never --dir: babashka.process owns
@@ -507,37 +508,18 @@
   (let [{:keys [args opts]} (cli/parse-args (vec argv) {:spec cli-spec})]
     (assoc opts :repo (first args))))
 
-(defn plan-target
-  "Resolve the three independent axes for a repo, and say which managed file
-  ids the repo lets us touch.
-
-  The axes:
-    :dir      where the live workflows are (.github or .gitea)
-    :publish  which release template to render (:clojars, :gitea or :none)
-    :mode     :pinned or :rolling
-
-  `--forge` is a SHORTHAND that sets :dir and :publish together, which is the
-  common case; an explicit --wf-dir or --publish overrides the half it names, so
-  the pair can be split. Everything unspecified is derived from the repo: the
-  directory from which workflow dir exists, :publish from version.edn, :mode
-  from a tracked VERSION.
-
-  `:managed` comes from the repo's :ci map and is an ALLOW-LIST of ids: absent
-  means every id the repo's publish kind renders."
+(defn- plan-target*
   [repo {:keys [forge wf-dir publish mode]}]
   (let [facts     (knobs/repo-facts repo)
-        ;; An invalid :ci map is THROWN, never quietly dropped: a knob that
-        ;; does not apply is a step the repo believes it already has.
         known     (knobs/validate (repo-ci repo))
         _         (when-not (:ok? known)
                     (throw (ex-info (str "invalid :ci in version.edn: "
                                          (str/join "; " (:errors known)))
                                     {:errors (:errors known)})))
         ci        (or (:ci known) {})
-        ;; --forge names both halves; --wf-dir and --publish each override theirs.
         forge-dir (when forge (if (= :gitea forge) :gitea :github))
         row-dir   (or wf-dir forge-dir (detect-dir-forge repo))
-        pub       (or publish (get publish-forge forge) (:publish facts) :clojars)
+        pub       (or publish (get publish-forge forge) (:publish facts))
         mode      (or mode (release-mode repo))
         all-ids   (keys (template-resources pub mode))
         names     (managed-names pub)
@@ -552,6 +534,27 @@
                             :when (or (nil? allow) (contains? allow id))]
                         [id (get names id)]))
      :unmanaged (if allow (vec (remove allow all-ids)) [])}))
+
+(defn plan-target
+  "Resolve the three independent axes for a repo, and say which managed file
+  ids the repo lets us touch.
+
+  The axes:
+    :dir      where the live workflows are (.github or .gitea)
+    :publish  which release template to render (:clojars, :gitea or :none)
+    :mode     :pinned or :rolling
+
+  `--forge` sets :dir and :publish together; an explicit --wf-dir or --publish
+  overrides the half it names. Everything unspecified is derived from the repo:
+  the directory from which workflow dir exists, :publish from version.edn,
+  :mode from a tracked VERSION.
+
+  `:managed` in the repo's :ci map is an allow-list of ids: absent means every
+  id the repo's publish kind renders. Any error names the repo."
+  [repo opts]
+  (try (plan-target* repo opts)
+       (catch clojure.lang.ExceptionInfo e
+         (throw (ex-info (str repo ": " (ex-message e)) (assoc (ex-data e) :repo (str repo)) e)))))
 
 (defn rendered-for
   "Managed file name -> rendered text for a resolved plan."

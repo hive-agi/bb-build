@@ -18,6 +18,15 @@
 
 (defn- non-blank? [s] (and (string? s) (not (str/blank? s))))
 
+(defn- ns-name?
+  "True when `s` is a dotted namespace name: letters, digits and . - _ ? ! * + < > =,
+  not starting with a digit."
+  [s]
+  (and (string? s)
+       (seq s)
+       (not (Character/isDigit (char (first s))))
+       (every? #(or (Character/isLetterOrDigit (char %)) (contains? (set ".-_?!*+<>=") %)) s)))
+
 (def ^:private string-vector
   "A vector of non-blank strings. The element type is deliberately open on
   CONTENT (a package name, a namespace, a path glob) and closed on SHAPE."
@@ -44,14 +53,12 @@
      [:gate-args    {:optional true} string-vector]
      [:release-args {:optional true} string-vector]]]
 
-   ;; Render the `clojure -T:build changelog` step. Derived when the repo keeps
-   ;; a CHANGELOG.md or its build.clj names the task, so a repo that already
-   ;; regenerates one needs no knob.
+   ;; Render the `clojure -T:build changelog` step.
    [:changelog {:optional true} :boolean]
 
-   ;; A workflow_dispatch bump-level input (patch / minor / major), and the
-   ;; bump step reading it.
-   [:bump-level {:optional true} :boolean]
+   ;; true: a workflow_dispatch level input (patch / minor / major) the bump
+   ;; step reads. :patch, :minor or :major: the level every release bumps by.
+   [:bump-level {:optional true} [:or :boolean [:enum :patch :minor :major]]]
 
    ;; apt package names the suite drives (vim, tmux, ripgrep, fd-find).
    [:apt {:optional true} string-vector]
@@ -62,7 +69,8 @@
    ;; Namespaces that must load under babashka: the check that catches a
    ;; JVM-only class in an :import or a catch clause, which the JVM suite
    ;; cannot see.
-   [:babashka-load {:optional true} string-vector]
+   [:babashka-load {:optional true}
+    [:vector [:and :string [:fn {:error/message "must be a namespace name"} ns-name?]]]]
 
    ;; Extra gate steps a repo needs before the suite runs. A vector of
    ;; {:name .. :run ..}, so the step body is DATA the repo owns while the
@@ -88,30 +96,26 @@
 (defn- digit? [c]
   (and c (<= (int \0) (int c) (int \9))))
 
-(defn- all-digits? [s]
-  (and (seq s) (every? digit? s)))
-
 (defn version-like?
-  "True when `s` names a version: either a bare number (25), or a digit run, a
-  dot and another digit run (1.12.7.1681, 13.7.0, 2026.10.26). Pure, and a scan
-  rather than a regex so it reads the same under babashka."
+  "True when `s` holds a digit run, a dot and another digit run (1.12.7.1681,
+  13.7.0, 2026.10.26). A bare number such as the 4 of `-n 4` is not a version.
+  Pure, and a scan rather than a regex so it reads the same under babashka."
   [s]
   (let [n (count s)]
-    (or (all-digits? s)
-        (loop [i 0]
-          (if (>= i n)
-            false
-            (if (digit? (nth s i))
-              (let [j (loop [j i]
-                        (if (and (< j n) (digit? (nth s j)))
-                          (recur (inc j))
-                          j))]
-                (if (and (< (inc j) n)
-                         (= \. (nth s j))
-                         (digit? (nth s (inc j))))
-                  true
-                  (recur j)))
-              (recur (inc i))))))))
+    (loop [i 0]
+      (if (>= i n)
+        false
+        (if (digit? (nth s i))
+          (let [j (loop [j i]
+                    (if (and (< j n) (digit? (nth s j)))
+                      (recur (inc j))
+                      j))]
+            (if (and (< (inc j) n)
+                     (= \. (nth s j))
+                     (digit? (nth s (inc j))))
+              true
+              (recur j)))
+          (recur (inc i)))))))
 
 (defn- strings-in
   "Every string anywhere in `x`, including map keys. Pure."
@@ -129,18 +133,21 @@
 
 ;; -- validation ------------------------------------------------------------
 
+(defn- error-line
+  "One printable line for a malli error: the :ci key path, the value, and why."
+  [{:keys [in value type] :as e}]
+  (str (str/join " " (map pr-str (cons :ci in))) " " (pr-str value) ": "
+       (if (= type ::m/extra-key) "unknown key" (me/error-message e))))
+
 (defn validate
   "Validate a :ci map. Answers {:ok? true :ci m} or
-  {:ok? false :errors [line ...]}. Each error is one printable English line."
+  {:ok? false :errors [line ...]}. Each error is one printable line naming the
+  key and the value."
   [ci]
   (let [ci   (or ci {})
         errs (concat
               (when-not (m/validate schema ci)
-                (let [h (me/humanize (m/explain schema ci))]
-                  (for [[k v] h]
-                    (str (name k) ": " (if (string? v)
-                                         v
-                                         (str/join "; " (map str (flatten [v]))))))))
+                (map error-line (:errors (m/explain schema ci))))
               (version-findings ci))]
     (if (seq errs)
       {:ok? false :errors (vec errs)}
@@ -148,24 +155,40 @@
 
 ;; -- facts: what is derived, never knobbed ---------------------------------
 
-(defn- read-edn-file
-  "The EDN in `f`, or nil when the file is absent or unreadable."
-  [f]
-  (when (fs/regular-file? f)
-    (try (edn/read-string (slurp (str f)))
-         (catch Exception _ nil))))
+(defn read-version-edn
+  "The map in the repo's version.edn, or nil when it has none. Throws, naming
+  the file, when it cannot be read as an EDN map."
+  [repo]
+  (let [f (fs/path repo "version.edn")]
+    (when (fs/regular-file? f)
+      (let [v (try (edn/read-string (slurp (str f)))
+                   (catch Exception e
+                     (throw (ex-info (str f ": unreadable: " (ex-message e))
+                                     {:file (str f)} e))))]
+        (when-not (or (nil? v) (map? v))
+          (throw (ex-info (str f ": not a map: " (pr-str v)) {:file (str f)})))
+        v))))
+
+(def publish-families
+  "version.edn :publish value -> the release template family it selects. An
+  absent :publish publishes nothing."
+  {nil           :none
+   :none         :none
+   :clojars      :clojars
+   :clojars-aot  :clojars
+   :gitea        :gitea
+   :gitea-source :gitea})
 
 (defn publish-kind
   "Which release template a version.edn :publish selects: :clojars, :gitea or
-  :none. The value is a keyword like :clojars, :clojars-aot, :gitea-source; the
-  family is the part before the hyphen, so a repo that adds a variant does not
-  need to be re-listed here. Pure."
+  :none. Throws, naming the value, for any :publish not in `publish-families`.
+  Pure."
   [publish]
-  (let [n (when publish (name publish))]
-    (cond (nil? n)                       :none
-          (str/starts-with? n "clojars") :clojars
-          (str/starts-with? n "gitea")   :gitea
-          :else                          :none)))
+  (if (contains? publish-families publish)
+    (get publish-families publish)
+    (throw (ex-info (str "version.edn :publish " (pr-str publish) " is not one of "
+                         (pr-str (vec (remove nil? (keys publish-families)))))
+                    {:publish publish}))))
 
 (defn repo-facts
   "The facts a render reads from the repo.
@@ -174,7 +197,7 @@
   :publish         the release template family version.edn names
   :github-dir? / :gitea-dir?  which workflow directory is live"
   [repo]
-  (let [version-edn (read-edn-file (fs/path repo "version.edn"))]
+  (let [version-edn (read-version-edn repo)]
     {:version-file? (fs/regular-file? (fs/path repo "VERSION"))
      :publish       (publish-kind (:publish version-edn))
      :github-dir?   (fs/directory? (fs/path repo ".github" "workflows"))
@@ -203,15 +226,29 @@
     "          sudo ln -sf \"$(command -v fdfind)\" /usr/local/bin/fd"
     ""))
 
+(defn yaml-quote
+  "`s` as a YAML double-quoted scalar. Pure."
+  [s]
+  (str "\""
+       (apply str (map (fn [c]
+                         (case c
+                           \\ "\\\\"
+                           \" "\\\""
+                           \newline "\\n"
+                           \return "\\r"
+                           \tab "\\t"
+                           (if (< (int c) 32) (format "\\x%02x" (int c)) (str c))))
+                       s))
+       "\""))
+
 (defn- step-block
   "One extra step, at the indentation a `- name:` line carries inside a job's
-  steps list. A multi-line `run` is emitted as a `|` literal so the YAML stays
-  readable and the step keeps its own semantics. Pure."
+  steps list. The run body is a `|` literal. Pure."
   [{:keys [name run id]}]
   (let [ind "      "
         body (str/join "\n" (map #(str "          " %) (str/split-lines run)))]
-    (str ind "- name: " name "\n"
-         (when id (str ind "  id: " id "\n"))
+    (str ind "- name: " (yaml-quote name) "\n"
+         (when id (str ind "  id: " (yaml-quote id) "\n"))
          ind "  run: |\n" body "\n")))
 
 (defn extra-steps
@@ -222,31 +259,64 @@
                 :release      (:release-steps ci))]
     (str/join "\n" (map step-block steps))))
 
+(defn- bump-level-token [level]
+  (cond (true? level)    ":${{ inputs.level || 'patch' }}"
+        (keyword? level) (str level)
+        :else            ":patch"))
+
 (defn settings
   "The conditions a template block may test and the tokens it may interpolate,
-  for one workflow, from the repo's :ci map and its facts. Pure: no file is
-  read here, so a render is a function of (template, :ci, facts) exactly as
-  the plan requires.
-
-  A token interpolates to the template's own default when the knob is off, so a
-  no-knob render is the template byte for byte. `:bump-level` is only the LEVEL
-  suffix, never the whole command, so the command itself stays readable in the
-  template."
+  for one workflow, from the repo's :ci map and its facts. Pure. Every token
+  interpolates to the template's own text when its knob is off."
   [ci facts workflow]
   (let [ci (or ci {})]
     {:conditions (cond-> #{}
-                   (or (:changelog ci) (:changelog? facts)) (conj :changelog)
-                   (:bump-level ci)          (conj :bump-level)
-                   (seq (:apt ci))            (conj :apt)
-                   (seq (:babashka-load ci)) (conj :babashka-load)
-                   (seq (:release-paths ci)) (conj :release-paths)
+                   (:changelog ci)                 (conj :changelog)
+                   (true? (:bump-level ci))        (conj :bump-level)
+                   (seq (:apt ci))                 (conj :apt)
+                   (seq (:babashka-load ci))       (conj :babashka-load)
+                   (seq (:release-paths ci))       (conj :release-paths)
+                   (seq (test-args ci workflow))   (conj :test-args)
                    (seq (extra-steps ci workflow)) (conj :extra-steps))
      :tokens {:test-args         (test-args ci workflow)
               :apt               (if (seq (:apt ci)) (str " " (str/join " " (:apt ci))) "")
               :fd-symlink        (fd-symlink ci)
               :release-paths     (str/join "\n" (map #(str "      - '" % "'") (:release-paths ci)))
               :extra-steps       (extra-steps ci workflow)
-              :bump-level        (if (:bump-level ci)
-                                   "${{ inputs.level || 'patch' }}"
-                                   ":patch")
-              :babashka-requires (str/join " " (map #(str "'" % "'") (:babashka-load ci)))}}))
+              :bump-level        (bump-level-token (:bump-level ci))
+              :babashka-requires (str/join " " (map #(str "'" %) (:babashka-load ci)))}}))
+
+(def ^:private knob-scope
+  "Knob -> the workflows it is a knob of. A knob outside its scope does not
+  apply to that workflow."
+  {:changelog     #{:release}
+   :bump-level    #{:release}
+   :release-paths #{:release}
+   :release-steps #{:release}
+   :apt           #{:staging-gate :release}
+   :test          #{:staging-gate :release}
+   :gate-steps    #{:staging-gate}
+   :babashka-load #{:staging-gate}})
+
+(defn- needs
+  "The template markers and tokens knob `k` needs to be honoured."
+  [ci k workflow]
+  (case k
+    :changelog     ["<!-- ci:if :changelog -->"]
+    :bump-level    (cond-> ["{{bump-level}}"]
+                     (true? (:bump-level ci)) (conj "<!-- ci:if :bump-level -->"))
+    :release-paths ["<!-- ci:if :release-paths -->" "{{release-paths}}"]
+    :apt           ["<!-- ci:if :apt -->" "{{apt}}"]
+    :babashka-load ["<!-- ci:if :babashka-load -->" "{{babashka-requires}}"]
+    :test          (if (seq (test-args ci workflow)) ["{{test-args}}"] [])
+    (:gate-steps :release-steps) ["<!-- ci:if :extra-steps -->" "{{extra-steps}}"]))
+
+(defn unhonoured
+  "The knobs in `ci` that apply to `workflow` but that `template-text` has no
+  marker or token for, as a sorted vector. Pure."
+  [ci workflow template-text]
+  (vec (sort (for [[k v] (dissoc (or ci {}) :managed)
+                   :when (and (some? v) (not (false? v))
+                              (contains? (knob-scope k) workflow)
+                              (not-every? #(str/includes? template-text %) (needs ci k workflow)))]
+               k))))
