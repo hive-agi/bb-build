@@ -398,7 +398,7 @@
       (testing (str ci-dir " clean")
         (is (empty? (ci/drift-findings (ci/rendered-for (ci/plan-target dir {}))
                                        (ci/read-workflows dir (:dir (ci/plan-target dir {}))))))
-        (is (= 0 (sh-exit "ci:drift" dir :dir ".")))))))
+        (is (= 0 (sh-exit "ci:drift" dir)))))))
 
 (deftest a-knobbed-repo-drifts-clean-and-then-detects-a-lost-step
   (let [dir (fixture ".github/workflows" {})]
@@ -412,18 +412,18 @@
       (let [gate (slurp (str (fs/path dir ".github/workflows/staging-gate.yml")))]
         (is (str/includes? gate "clojure -M:test --skip-meta :live"))
         (is (str/includes? gate "vim")))
-      (is (= 0 (sh-exit "ci:drift" dir :dir "."))))
+      (is (= 0 (sh-exit "ci:drift" dir))))
     (testing "and a hand edit is caught, so a repo with knobs is still byte-checked"
       (let [f (str (fs/path dir ".github/workflows/staging-gate.yml"))]
         (spit f (str (slurp f) "\n# hand-edited\n")))
-      (is (= 1 (sh-exit "ci:drift" dir :dir "."))))))
+      (is (= 1 (sh-exit "ci:drift" dir))))))
 
 (deftest an-invalid-ci-map-is-refused-by-the-task-not-silently-ignored
   (let [dir (fixture ".github/workflows" {})]
     (write-version-edn! dir {:publish :clojars :ci {:java-version "25"}})
-    (is (= 1 (sh-exit "ci:drift" dir :dir ".")))
+    (is (= 1 (sh-exit "ci:drift" dir)))
     (spit (str (fs/path dir "VERSION")) "0.1.0\n")
-    (is (= 1 (sh-exit "ci:sync" dir :dir ".")))))
+    (is (= 1 (sh-exit "ci:sync" dir)))))
 
 (defn- plan-error [dir]
   (try (ci/plan-target dir {}) nil (catch Exception e (ex-message e))))
@@ -475,7 +475,7 @@
 (deftest sync-without-write-changes-nothing
   (let [dir (fixture ".github/workflows" {"staging-gate.yml" "name: stale\n"})
         f   (str (fs/path dir ".github/workflows/staging-gate.yml"))
-        out (ok-text "ci:sync" dir :dir ".")]
+        out (ok-text "ci:sync" dir)]
     (is (= "name: stale\n" (slurp f)))
     (is (str/includes? out "--- a/staging-gate.yml"))
     (is (str/includes? out "re-run with --write"))))
@@ -485,7 +485,7 @@
         clean (managed-into (fixture ".github/workflows" {}) ".github/workflows")
         bad   (fixture ".github/workflows" {})
         _     (write-version-edn! bad {:publish :clojar})
-        res   (p/sh {:continue true} "bb" "ci:sync" stale clean bad :dir ".")
+        res   (p/sh {:continue true} "bb" "ci:sync" stale clean bad)
         lines (str/split-lines (:out res))
         tail  (drop-while #(not (str/starts-with? % "ci:sync: re-sweep list:")) lines)]
     (is (= 1 (:exit res)) "a refused repo fails the run")
@@ -498,15 +498,15 @@
 (deftest sync-with-write-is-idempotent
   (let [dir (fixture ".github/workflows" {})
         f   (str (fs/path dir ".github/workflows/staging-gate.yml"))]
-    (ok-text "ci:sync" dir "--write" :dir ".")
+    (ok-text "ci:sync" dir "--write")
     (let [first-text (slurp f)]
       (is (= (get (ci/rendered-for (ci/plan-target dir {})) "staging-gate.yml") first-text))
-      (is (str/includes? (ok-text "ci:sync" dir "--write" :dir ".")
+      (is (str/includes? (ok-text "ci:sync" dir "--write")
                          "already match their templates"))
-      (is (= 0 (sh-exit "ci:drift" dir :dir "."))))))
+      (is (= 0 (sh-exit "ci:drift" dir))))))
 
 (deftest an-unmanaged-file-is-never-touched
   (let [dir (managed-into (fixture ".github/workflows" {"notes.yml" "custom\n"})
                           ".github/workflows")]
-    (ok-text "ci:sync" dir "--write" :dir ".")
+    (ok-text "ci:sync" dir "--write")
     (is (= "custom\n" (slurp (str (fs/path dir ".github/workflows/notes.yml")))))))
