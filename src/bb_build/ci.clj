@@ -583,47 +583,85 @@
        (when (seq unmanaged)
          (str "; unmanaged: " (str/join "," (map name unmanaged))))))
 
+(defn sync-repo
+  "The dry-run sync of one repo: {:repo r :plan p :expected m :diffs {path diff}}
+  or {:repo r :error msg}. Writes nothing."
+  [repo opts]
+  (try
+    (if-not (fs/directory? repo)
+      {:repo repo :error (str "not a directory: " repo)}
+      (let [plan     (plan-target repo opts)
+            actual   (read-workflows repo (:dir plan))
+            expected (rendered-for plan)
+            copies   (filterv #(#{:missing :differs} (:kind %))
+                              (drift-findings expected actual))]
+        {:repo     repo
+         :plan     plan
+         :expected expected
+         :diffs    (into (sorted-map)
+                         (for [{:keys [path kind]} copies]
+                           [path (unified-diff path
+                                               (if (= :missing kind) "" (get actual path ""))
+                                               (get expected path))]))}))
+    (catch Exception e
+      {:repo repo :error (ex-message e)})))
+
+(defn resweep-lines
+  "The re-sweep list for a set of sync results: one line per repo whose managed
+  files would change, naming them, one per repo that could not be planned, and
+  a count. Pure."
+  [results]
+  (let [changed (filter #(seq (:diffs %)) results)
+        failed  (filter :error results)]
+    (concat
+     [(str "ci:sync: re-sweep list: " (count changed) " repo(s) would change, "
+           (count failed) " refused")]
+     (for [{:keys [repo diffs]} changed]
+       (str "ci:sync: re-sweep: " repo " " (str/join "," (keys diffs))))
+     (for [{:keys [repo error]} failed]
+       (str "ci:sync: re-sweep refused: " repo ": " error)))))
+
 (defn sync-task
-  "ci:sync <repo-dir> [--wf-dir github|gitea] [--publish clojars|gitea|none]
+  "ci:sync <repo-dir>... [--wf-dir github|gitea] [--publish clojars|gitea|none]
   [--mode pinned|rolling] [--forge github|gitea] [--write]:
 
-  Render each managed template into the repo's workflow directory, printing a
-  unified diff. The three axes are resolved independently: the directory from
-  where the live workflows are, the release template from version.edn :publish,
-  the release mode from a tracked VERSION. --forge is a shorthand that sets the
-  directory and the release template together. Writes only with --write, and
-  only the files the repo's :ci :managed allow-list names."
+  Render each managed template into each repo's workflow directory, printing a
+  unified diff, then the re-sweep list: the repos whose managed files would
+  change, and the repos that were refused. Writes only with --write, and only
+  the files the repo's :ci :managed allow-list names. Exits 1 when any repo was
+  refused."
   [argv]
-  (let [{:keys [repo write help]} (parse-target argv)]
-    (when (or help (nil? repo))
-      (println "usage: bb ci:sync <repo-dir> [--wf-dir github|gitea] [--publish clojars|gitea|none] [--mode pinned|rolling] [--forge github|gitea] [--write]")
-      (System/exit (if (nil? repo) 2 0)))
-    (ok-dir? repo)
-    (let [plan     (plan-target repo (parse-target argv))
-          {:keys [dir]} plan
-          wf-dir   (workflow-dir repo dir)
-          actual   (read-workflows repo dir)
-          expected (rendered-for plan)
-          findings (drift-findings expected actual)
-          copies   (filterv #(#{:missing :differs} (:kind %)) findings)]
-      (if (empty? copies)
-        (println (str "ci:sync: " repo " (" (describe-plan plan) "): all "
-                      (count expected) " managed workflows already match their templates"))
-        (let [diffs (into (sorted-map)
-                          (for [{:keys [path kind]} copies]
-                            [path (unified-diff path
-                                                (if (= :missing kind) "" (get actual path ""))
-                                                (get expected path))]))]
-          (println (str "ci:sync: " repo " (" (describe-plan plan) "): "
-                        (count diffs) " managed file(s) to render"))
-          (doseq [[_ diff] diffs] (print diff))
-          (if write
-            (do (fs/create-dirs wf-dir)
-                (doseq [[path _] diffs]
-                  (spit (str (fs/path wf-dir path)) (get expected path))
-                  (println (str "ci:sync: wrote " (fs/path wf-dir path)))))
-            (println (str "ci:sync: " (count diffs)
-                          " file(s) would change; re-run with --write to apply"))))))))
+  (let [{:keys [args opts]} (cli/parse-args (vec argv) {:spec cli-spec})
+        {:keys [write help]} opts
+        repos (vec args)]
+    (when (or help (empty? repos))
+      (println "usage: bb ci:sync <repo-dir>... [--wf-dir github|gitea] [--publish clojars|gitea|none] [--mode pinned|rolling] [--forge github|gitea] [--write]")
+      (System/exit (if (empty? repos) 2 0)))
+    (let [results (mapv #(sync-repo % opts) repos)]
+      (doseq [{:keys [repo plan expected diffs error]} results]
+        (cond
+          error
+          (println (str "ci:sync: error: " error))
+
+          (empty? diffs)
+          (println (str "ci:sync: " repo " (" (describe-plan plan) "): all "
+                        (count expected) " managed workflows already match their templates"))
+
+          :else
+          (let [wf-dir (workflow-dir repo (:dir plan))]
+            (println (str "ci:sync: " repo " (" (describe-plan plan) "): "
+                          (count diffs) " managed file(s) to render"))
+            (doseq [[_ diff] diffs] (print diff))
+            (if write
+              (do (fs/create-dirs wf-dir)
+                  (doseq [[path _] diffs]
+                    (spit (str (fs/path wf-dir path)) (get expected path))
+                    (println (str "ci:sync: wrote " (fs/path wf-dir path)))))
+              (println (str "ci:sync: " (count diffs)
+                            " file(s) would change; re-run with --write to apply"))))))
+      (doseq [l (resweep-lines results)] (println l))
+      (when (some :error results)
+        (System/exit 1)))))
 
 (defn drift-task
   "ci:drift <repo-dir> [--wf-dir github|gitea] [--publish clojars|gitea|none]

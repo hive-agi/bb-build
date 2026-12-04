@@ -480,6 +480,21 @@
     (is (str/includes? out "--- a/staging-gate.yml"))
     (is (str/includes? out "re-run with --write"))))
 
+(deftest sync-ends-with-the-re-sweep-list
+  (let [stale (fixture ".github/workflows" {"staging-gate.yml" "name: stale\n"})
+        clean (managed-into (fixture ".github/workflows" {}) ".github/workflows")
+        bad   (fixture ".github/workflows" {})
+        _     (write-version-edn! bad {:publish :clojar})
+        res   (p/sh {:continue true} "bb" "ci:sync" stale clean bad :dir ".")
+        lines (str/split-lines (:out res))
+        tail  (drop-while #(not (str/starts-with? % "ci:sync: re-sweep list:")) lines)]
+    (is (= 1 (:exit res)) "a refused repo fails the run")
+    (is (= (str "ci:sync: re-sweep list: 1 repo(s) would change, 1 refused") (first tail)))
+    (is (= (str "ci:sync: re-sweep: " stale " staging-gate.yml") (second tail)))
+    (is (str/starts-with? (nth tail 2) (str "ci:sync: re-sweep refused: " bad ": ")))
+    (is (str/includes? (nth tail 2) ":clojar"))
+    (is (= 3 (count tail)) "the clean repo is not on the list")))
+
 (deftest sync-with-write-is-idempotent
   (let [dir (fixture ".github/workflows" {})
         f   (str (fs/path dir ".github/workflows/staging-gate.yml"))]
