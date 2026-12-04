@@ -167,29 +167,16 @@
           (str/starts-with? n "gitea")   :gitea
           :else                          :none)))
 
-(defn build-defines-changelog?
-  "True when the build script's text names the `changelog` task."
-  [text]
-  (boolean (and text (str/includes? text "changelog"))))
-
 (defn repo-facts
-  "The facts a render reads, so a repo gets a step from what it IS rather than
-  from what someone remembered to declare.
+  "The facts a render reads from the repo.
 
   :version-file?   a tracked VERSION floor, so the release is PINNED
   :publish         the release template family version.edn names
-  :changelog?      the repo keeps a CHANGELOG.md (the hive build's `changelog`
-                   task regenerates that file, so keeping it IS the signal),
-                   or its own build.clj names the task
   :github-dir? / :gitea-dir?  which workflow directory is live"
   [repo]
-  (let [version-edn (read-edn-file (fs/path repo "version.edn"))
-        build       (fs/path repo "build.clj")]
+  (let [version-edn (read-edn-file (fs/path repo "version.edn"))]
     {:version-file? (fs/regular-file? (fs/path repo "VERSION"))
      :publish       (publish-kind (:publish version-edn))
-     :changelog?    (or (fs/regular-file? (fs/path repo "CHANGELOG.md"))
-                        (build-defines-changelog?
-                         (when (fs/regular-file? build) (slurp (str build)))))
      :github-dir?   (fs/directory? (fs/path repo ".github" "workflows"))
      :gitea-dir?    (fs/directory? (fs/path repo ".gitea" "workflows"))}))
 

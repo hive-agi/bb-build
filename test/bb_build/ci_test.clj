@@ -55,6 +55,25 @@
 
 ;; ── pure core ──────────────────────────────────────────────────────────────
 
+(defn- golden
+  "The template text at base fb58a25."
+  [name]
+  (slurp (str (fs/path repo-root "test/bb_build/golden_fb58a25" name))))
+
+(defn- realistic-repo
+  "A temp repo shaped like a hive library: version.edn, VERSION, CHANGELOG.md,
+  a build.clj that names the changelog task, a bb.edn, src and test."
+  [ci-dir version-map]
+  (let [dir (fixture ci-dir {})]
+    (write-version-edn! dir version-map)
+    (spit (str (fs/path dir "VERSION")) "0.4.2\n")
+    (spit (str (fs/path dir "CHANGELOG.md")) "# Changelog\n")
+    (spit (str (fs/path dir "build.clj")) "(ns build)\n(defn changelog [_])\n")
+    (spit (str (fs/path dir "bb.edn")) "{:tasks {test:bb {}}}\n")
+    (fs/create-dirs (fs/path dir "src"))
+    (fs/create-dirs (fs/path dir "test"))
+    dir))
+
 (deftest render-is-byte-identical-for-every-repo
   (testing "a template with no condition renders to itself"
     (is (= "a\nb\n" (ci/render-plain "a\nb")))
@@ -66,23 +85,17 @@
             :let [text (template-text name)]]
       (is (= (ci/render-plain text) (ci/render-plain (ci/render-plain text))) name))))
 
-(deftest every-template-renders-todays-bytes-when-no-knob-applies
-  ;; This is the byte-identity guarantee: for a repo with no :ci map, the
-  ;; renderer must reproduce the template exactly, markers and all removed, and
-  ;; interpolate nothing. Proved per template, against the text itself.
-  (doseq [[name wf] [["staging-gate.yml" :staging-gate]
-                     ["release-clojars.yml" :release]
-                     ["release-gitea.yml" :release]
-                     ["release-gitea-rolling.yml" :release]]
-          :let [text (template-text name)
-                out  (ci/render-with text (knobs/settings {} {} wf))]]
-    (testing name
-      (is (not (str/includes? out "<!-- ci:if")) "no marker survives")
-      (is (not (str/includes? out "<!-- ci:endif"))
-          "no marker survives")
-      (is (not (str/includes? out "{{test-args}}")) "no token survives")
-      (is (not (str/includes? out "{{bump-level-step}}")))
-      (is (str/includes? out "java-version: '25'") "the template body is intact"))))
+(deftest a-repo-with-no-ci-key-renders-the-base-bytes
+  (doseq [[ci-dir version-map pinned? release-golden]
+          [[".github/workflows" {:lib 'x/y :publish :clojars} true "release-clojars.yml"]
+           [".gitea/workflows" {:lib 'x/y :publish :gitea} true "release-gitea.yml"]
+           [".gitea/workflows" {:lib 'x/y :publish :gitea} false "release-gitea-rolling.yml"]]]
+    (let [dir (realistic-repo ci-dir version-map)
+          _   (when-not pinned? (fs/delete (fs/path dir "VERSION")))
+          out (ci/rendered-for (ci/plan-target dir {}))]
+      (testing release-golden
+        (is (= (ci/render-plain (golden "staging-gate.yml")) (get out "staging-gate.yml")))
+        (is (= (ci/render-plain (golden release-golden)) (get out "release.yml")))))))
 
 (deftest a-marker-block-is-kept-only-when-its-condition-holds
   (let [t "a\n<!-- ci:if :x -->\nb\n<!-- ci:endif -->\nc\n"]
@@ -171,24 +184,15 @@
                                                             {} :staging-gate))
                             "ZZTOP")))))
 
-(deftest the-changelog-step-appears-as-a-knob-and-as-a-derived-fact
-  (testing "off: no changelog step"
-    (is (not (str/includes? (ci/render-with (template-text "release-clojars.yml")
-                                            (knobs/settings {} {:changelog? false} :release))
-                            "Regenerate changelog"))))
-  (testing "on: the step is rendered"
-    (is (str/includes? (ci/render-with (template-text "release-clojars.yml")
-                                       (knobs/settings {} {:changelog? true} :release))
-                       "clojure -T:build changelog")))
-  (testing "the explicit knob works even with no fact"
+(deftest the-changelog-step-is-opt-in
+  (testing "off: no step, even in a repo that keeps a CHANGELOG.md"
+    (let [dir (realistic-repo ".github/workflows" {:lib 'x/y :publish :clojars})]
+      (is (not (str/includes? (get (ci/rendered-for (ci/plan-target dir {})) "release.yml")
+                              "Regenerate changelog")))))
+  (testing "on: the knob renders the step"
     (is (str/includes? (ci/render-with (template-text "release-clojars.yml")
                                        (knobs/settings {:changelog true} {} :release))
-                       "clojure -T:build changelog")))
-  (testing "the derived fact is a CHANGELOG.md in the tree, not a knob"
-    (let [dir (fixture ".github/workflows" {})]
-      (is (false? (:changelog? (knobs/repo-facts dir))))
-      (spit (str (fs/path dir "CHANGELOG.md")) "# log\n")
-      (is (true? (:changelog? (knobs/repo-facts dir)))))))
+                       "clojure -T:build changelog"))))
 
 (deftest the-bump-level-knob-renders-the-dispatch-input-and-reads-it
   (testing "off: patch-only, no inputs block"
