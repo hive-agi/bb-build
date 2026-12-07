@@ -623,7 +623,7 @@
         (testing (pr-str k v)
           (is (str/includes? msg (str dir)) "names the repo")
           (is (str/includes? msg (str (pr-str :test) " " (pr-str k))) "names the key")
-          (is (str/includes? msg (pr-str v)) "names the value")
+          (is (str/includes? msg (knobs/show v)) "names the value, escaped")
           (is (str/includes? msg "control character")))))))
 
 (deftest a-control-character-in-a-release-path-is-refused-at-sync
@@ -664,6 +664,117 @@
                                    (after frag "cognitect.test-runner" nil)
                                    frag)]]
                 (is (= {:exit 0 :words [v]} (shell-words frag)) (str name ": " l))))))))))
+
+;; ── PR 12 review round 2 B2: an allow-list, printable ASCII only ─────────────
+
+(defn- escaped
+  "Reference rendering of a refused value in a message: double-quoted, with
+  \\ \" \\n \\r \\t written as in Clojure and every other code unit outside
+  0x20-0x7E as \\uXXXX, so the message itself stays one printable line."
+  [s]
+  (str "\""
+       (apply str (map (fn [c]
+                         (let [i (int c)]
+                           (cond (= c \") "\\\""
+                                 (= c \\) "\\\\"
+                                 (= c \newline) "\\n"
+                                 (= c \return) "\\r"
+                                 (= c \tab) "\\t"
+                                 (<= 0x20 i 0x7e) (str c)
+                                 :else (format "\\u%04x" i))))
+                       s))
+       "\""))
+
+(def ^:private unicode-probes
+  "The round-2 review's line breaks (LS, PS, NEL) and other code points outside
+  printable ASCII: a Latin letter, a zero-width space, a BOM and an emoji."
+  ["a\u2028b" "a\u2029b" "a\u0085b" "caf\u00e9" "a\u200bb" "a\ufeffb" "a\ud83d\ude00b"])
+
+(defn- first-bad-code-point [s]
+  (first (filter #(not (<= 0x20 % 0x7e)) (map int (.toArray (.codePoints ^String s))))))
+
+(defn- refusal-names? [msg dir key-text v]
+  (and (str/includes? msg (str dir))
+       (str/includes? msg key-text)
+       (str/includes? msg (escaped v))
+       (str/includes? msg (format "U+%04X" (first-bad-code-point v)))))
+
+(deftest a-non-ascii-test-arg-is-refused-at-sync-naming-repo-key-and-escaped-value
+  (doseq [k [:args :gate-args :release-args]
+          v unicode-probes]
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci {:test {k ["-n" v]}}})
+      (let [msg (str (plan-error dir))]
+        (is (refusal-names? msg dir (str (pr-str :test) " " (pr-str k)) v) (str k " " (escaped v) ": " msg))))))
+
+(deftest every-knob-interpolated-into-a-run-line-or-yaml-scalar-is-printable-ascii
+  (doseq [v unicode-probes
+          [label ci] [[":release-paths" {:release-paths [v]}]
+                      [":babashka-load" {:babashka-load [(str "hive." v)]}]
+                      [":gate-steps" {:gate-steps [{:name v :run "true"}]}]
+                      [":gate-steps" {:gate-steps [{:name "n" :id v :run "true"}]}]
+                      [":gate-steps" {:gate-steps [{:name "n" :run (str "echo " v)}]}]
+                      [":release-steps" {:release-steps [{:name v :run "true"}]}]]]
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci ci})
+      (let [msg (str (plan-error dir))]
+        (is (and (str/includes? msg (str dir)) (str/includes? msg label)
+                 (str/includes? msg (format "U+%04X" (first-bad-code-point v)))
+                 (not (str/includes? msg v)))
+            (str label " " (escaped v) ": " msg))))))
+
+(deftest a-multi-line-step-run-body-is-still-accepted
+  (is (:ok? (knobs/validate {:gate-steps [{:name "Setup" :run "set -e\nsudo apt-get update\n"}]}))))
+
+(deftest sync-of-a-line-separator-arg-is-a-one-line-refusal
+  (let [dir (fixture ".github/workflows" {})]
+    (write-version-edn! dir {:publish :clojars :ci {:test {:args ["a\u2028b"]}}})
+    (let [res (p/sh {:continue true} "bb" "ci:sync" dir)]
+      (is (= 1 (:exit res)))
+      (is (str/includes? (:out res) "re-sweep list: 0 repo(s) would change, 1 refused"))
+      (is (str/includes? (:out res) "\\u2028") "the code point is shown escaped")
+      (is (not (str/includes? (:out res) "\u2028")) "and never raw"))))
+
+(defn- random-string
+  "A string of code points from a wide range: mostly printable ASCII, with
+  control characters, the YAML line breaks, Latin-1, the BMP and the astral
+  planes mixed in."
+  [^java.util.Random rnd]
+  (let [n (.nextInt rnd 9)]
+    (apply str
+           (repeatedly n
+                       #(let [cp (case (.nextInt rnd 8)
+                                   (0 1 2 3) (+ 0x20 (.nextInt rnd 95))
+                                   4 (nth [0 9 10 13 27 127 0x85 0x2028 0x2029 0xfeff 0x200b] (.nextInt rnd 11))
+                                   5 (+ 0x80 (.nextInt rnd 0x780))
+                                   6 (let [c (.nextInt rnd 0x10000)] (if (<= 0xd800 c 0xdfff) 0x41 c))
+                                   7 (+ 0x10000 (.nextInt rnd 0x100000)))]
+                          (String. (Character/toChars cp)))))))
+
+(deftest property-a-test-arg-is-refused-or-one-shell-word-in-yaml-that-parses
+  (let [rnd (java.util.Random. 20261207)]
+    (dotimes [_ 150]
+      (let [v  (random-string rnd)
+            ci {:test {:args ["-n" v]}}
+            ok (:ok? (knobs/validate ci))]
+        (if (or (not ok) (str/blank? v))
+          (is (not ok) (str "accepted " (escaped v)))
+          (let [text (get (ci/rendered-templates :clojars :pinned ci {}) "staging-gate.yml")
+                line (first (filter #(str/includes? % "main) clojure -M:test") (str/split-lines text)))]
+            (is (every? #(<= 0x20 (int %) 0x7e) v) (str "accepted non-ASCII " (escaped v)))
+            (is (seq (yaml-strings text)) (str "YAML parses for " (escaped v)))
+            (is (= {:exit 0 :words ["-n" v]} (shell-words (after line "-M:test" " ;;")))
+                (escaped v))))))))
+
+(deftest property-a-release-path-is-refused-or-read-back-exactly
+  (let [rnd (java.util.Random. 7)]
+    (dotimes [_ 150]
+      (let [v  (random-string rnd)
+            ci {:release-paths [v]}]
+        (when (:ok? (knobs/validate ci))
+          (is (every? #(<= 0x20 (int %) 0x7e) v) (str "accepted non-ASCII " (escaped v)))
+          (is (some #{v} (yaml-strings (get (ci/rendered-templates :clojars :pinned ci {}) "release.yml")))
+              (escaped v)))))))
 
 (deftest apt-takes-debian-package-names-only
   (is (:ok? (knobs/validate {:apt ["vim" "fd-find" "libstdc++6" "g++"]})))
