@@ -27,6 +27,18 @@
        (not (Character/isDigit (char (first s))))
        (every? #(or (Character/isLetterOrDigit (char %)) (contains? (set ".-_?!*+<>=") %)) s)))
 
+(defn- debian-package?
+  "True when `s` is a Debian package name: lower-case letters, digits and + . -,
+  at least two characters, starting with a letter or digit (Debian Policy 5.6.1).
+  Such a name is always one shell word."
+  [s]
+  (and (string? s)
+       (>= (count s) 2)
+       (let [c (first s)] (or (Character/isDigit (char c)) (<= (int \a) (int c) (int \z))))
+       (every? #(or (Character/isDigit (char %)) (<= (int \a) (int %) (int \z))
+                    (contains? #{\+ \. \-} %))
+               s)))
+
 (def ^:private string-vector
   "A vector of non-blank strings. The element type is deliberately open on
   CONTENT (a package name, a namespace, a path glob) and closed on SHAPE."
@@ -60,8 +72,11 @@
    ;; step reads. :patch, :minor or :major: the level every release bumps by.
    [:bump-level {:optional true} [:or :boolean [:enum :patch :minor :major]]]
 
-   ;; apt package names the suite drives (vim, tmux, ripgrep, fd-find).
-   [:apt {:optional true} string-vector]
+   ;; apt package names the suite drives (vim, tmux, ripgrep, fd-find). Names
+   ;; only: no option, no version pin, no shell text.
+   [:apt {:optional true}
+    [:vector [:and :string [:fn {:error/message "must be a Debian package name ([a-z0-9][a-z0-9+.-]+)"}
+                            debian-package?]]]]
 
    ;; Extra `on.push.paths` globs for the release trigger.
    [:release-paths {:optional true} string-vector]
@@ -205,8 +220,20 @@
 
 ;; -- settings: knobs + facts -> what the renderer needs --------------------
 
+(defn- shell-safe-char? [c]
+  (or (Character/isLetterOrDigit (char c)) (contains? (set "_@%+=:,./-") c)))
+
+(defn shell-word
+  "`s` as exactly one POSIX shell word. A word made only of letters, digits and
+  _ @ % + = : , . / - is left bare (so `-n 4` and `:live` render as written);
+  anything else is single-quoted, with each ' written as '\\''. Pure."
+  [s]
+  (if (and (seq s) (every? shell-safe-char? s))
+    s
+    (str "'" (str/replace s "'" "'\\''") "'")))
+
 (defn- join-args [xs]
-  (if (seq xs) (str " " (str/join " " xs)) ""))
+  (if (seq xs) (str " " (str/join " " (map shell-word xs))) ""))
 
 (defn test-args
   "The words appended to `clojure -M:test` in `workflow`, as a string with a
@@ -279,9 +306,9 @@
                    (seq (test-args ci workflow))   (conj :test-args)
                    (seq (extra-steps ci workflow)) (conj :extra-steps))
      :tokens {:test-args         (test-args ci workflow)
-              :apt               (if (seq (:apt ci)) (str " " (str/join " " (:apt ci))) "")
+              :apt               (join-args (:apt ci))
               :fd-symlink        (fd-symlink ci)
-              :release-paths     (str/join "\n" (map #(str "      - '" % "'") (:release-paths ci)))
+              :release-paths     (str/join "\n" (map #(str "      - '" (str/replace % "'" "''") "'") (:release-paths ci)))
               :extra-steps       (extra-steps ci workflow)
               :bump-level        (bump-level-token (:bump-level ci))
               :babashka-requires (str/join " " (map #(str "'" %) (:babashka-load ci)))}}))

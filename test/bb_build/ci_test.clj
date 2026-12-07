@@ -33,7 +33,7 @@
       (let [f (fs/path dir ci-dir name)]
         (fs/create-dirs (fs/parent f))
         (spit (str f) text)))
-    (fs/delete-on-exit dir)
+    (.addShutdownHook (Runtime/getRuntime) (Thread. #(fs/delete-tree dir)))
     dir))
 
 (defn- write-version-edn!
@@ -511,6 +511,117 @@
                           ".github/workflows")]
     (ok-text "ci:sync" dir "--write")
     (is (= "custom\n" (slurp (str (fs/path dir ".github/workflows/notes.yml")))))))
+
+;; ── second review Q5 M1: an unknown --wf-dir, an exception with no message ──
+
+(deftest an-unknown-wf-dir-is-one-refusal-line-and-the-re-sweep-list-still-prints
+  (let [dir (fixture ".github/workflows" {})
+        res (p/sh {:continue true} "bb" "ci:sync" dir "--wf-dir" "foo")
+        out (:out res)]
+    (is (= 1 (:exit res)) "a refused repo fails the run")
+    (is (not (str/includes? (str (:err res)) "Exception")) "no stack trace")
+    (is (some #(and (str/starts-with? % (str "ci:sync: error: " dir ": "))
+                    (str/includes? % "--wf-dir")
+                    (str/includes? % ":foo"))
+              (str/split-lines out))
+        "one line naming the repo, the flag and the value")
+    (is (str/includes? out "ci:sync: re-sweep list: 0 repo(s) would change, 1 refused"))))
+
+(deftest drift-with-an-unknown-wf-dir-is-one-line-not-a-stack-trace
+  (let [dir (fixture ".github/workflows" {})
+        res (p/sh {:continue true} "bb" "ci:drift" dir "--wf-dir" "foo")]
+    (is (= 1 (:exit res)))
+    (is (= "" (str (:err res))) "no stack trace")
+    (is (= [(str "ci:drift: error: " dir ": --wf-dir :foo is not one of [:github :gitea]")]
+           (str/split-lines (:out res))))))
+
+(deftest an-unknown-forge-is-refused-not-read-as-github
+  (let [dir (fixture ".github/workflows" {})]
+    (write-version-edn! dir {:publish :clojars})
+    (let [e (try (ci/plan-target dir {:forge :foo}) nil (catch Exception e e))]
+      (is (some? e))
+      (is (str/includes? (str (ex-message e)) "--forge")))))
+
+(deftest a-sync-error-with-no-message-is-still-an-error-naming-the-class
+  (let [dir (fixture ".github/workflows" {})]
+    (with-redefs [ci/read-workflows (fn [& _] (throw (NullPointerException.)))]
+      (let [{:keys [error] :as r} (ci/sync-repo dir {})]
+        (is (contains? r :error))
+        (is (string? error))
+        (is (str/includes? (str error) "NullPointerException"))))))
+
+;; ── second review Q5 M2: :test args and :apt are one shell word each ──────────
+
+(def ^:private shell-probes
+  "The second review's probes: a regex with shell metacharacters, a glob, a
+  second command, and a single quote."
+  ["-r" "(a|b)-test" ".*-test$" "x; echo PWNED" "it's"])
+
+(defn- shell-words
+  "The words bash reads from `words-src` (a fragment of a rendered shell line),
+  expanded in a temp dir holding a file the glob probe would match. Returns
+  {:exit n :words [..]}."
+  [words-src]
+  (let [dir (str (fs/create-temp-dir {:prefix "bb-build-shell-"}))]
+    (try
+      (spit (str (fs/path dir ".x-test$")) "")
+      (let [{:keys [exit out]} (p/sh {:dir dir :continue true}
+                                     "bash" "-c" (str "printf '%s\\n' " words-src))]
+        {:exit exit :words (str/split-lines out)})
+      (finally (fs/delete-tree dir)))))
+
+(defn- after
+  "The text of the first line of `text` holding `marker`, after `marker` and
+  before `end` (or to the end of the line)."
+  [text marker end]
+  (let [line (first (filter #(str/includes? % marker) (str/split-lines text)))
+        tail (subs line (+ (str/index-of line marker) (count marker)))]
+    (if-let [i (and end (str/index-of tail end))] (subs tail 0 i) tail)))
+
+(defn- yaml-strings
+  "Every string anywhere in the parsed YAML of `text`."
+  [text]
+  (filter string? (tree-seq coll? seq (yaml/parse-string text))))
+
+(deftest test-args-reach-the-shell-as-one-word-each
+  (doseq [[tpl wf marker end] [["staging-gate.yml" :staging-gate "main) clojure -M:test" " ;;"]
+                               ["staging-gate.yml" :staging-gate "-m cognitect.test-runner" " ;;"]
+                               ["release-clojars.yml" :release "clojure -M:test" nil]
+                               ["release-gitea.yml" :release "clojure -M:test" nil]
+                               ["release-gitea-rolling.yml" :release "clojure -M:test" nil]]]
+    (testing (str tpl " " marker)
+      (let [out (ci/render-with (template-text tpl)
+                                (knobs/settings {:test {:args shell-probes}} {} wf))]
+        (is (some #(str/includes? % marker) (yaml-strings out)) "the render is still YAML")
+        (is (= {:exit 0 :words shell-probes} (shell-words (after out marker end))))))))
+
+(deftest apt-packages-reach-the-shell-as-one-word-each
+  ;; :apt is validated to Debian package names, so the probes go through
+  ;; settings directly: the quoting must hold even for a value validation
+  ;; would refuse.
+  (doseq [[tpl wf] [["staging-gate.yml" :staging-gate] ["release-clojars.yml" :release]]]
+    (testing tpl
+      (let [out (ci/render-with (template-text tpl)
+                                (knobs/settings {:apt ["vim" "x; echo PWNED" "(a|b)"]} {} wf))]
+        (is (some #(str/includes? % "--no-install-recommends") (yaml-strings out)))
+        (is (= {:exit 0 :words ["vim" "x; echo PWNED" "(a|b)"]}
+               (shell-words (after out "--no-install-recommends" nil))))))))
+
+(deftest apt-takes-debian-package-names-only
+  (is (:ok? (knobs/validate {:apt ["vim" "fd-find" "libstdc++6" "g++"]})))
+  (doseq [bad ["x; echo PWNED" "(a|b)" "vim tmux" "Vim" "-y" "pkg=1"]]
+    (is (not (:ok? (knobs/validate {:apt [bad]}))) bad)))
+
+(deftest a-plain-word-renders-unquoted
+  (is (= " --skip-meta :live -n 4 hive.a-test/x"
+         (knobs/test-args {:test {:args ["--skip-meta" ":live" "-n" "4" "hive.a-test/x"]}}
+                          :staging-gate)))
+  (is (= " vim fd-find" (:apt (:tokens (knobs/settings {:apt ["vim" "fd-find"]} {} :staging-gate))))))
+
+(deftest a-release-path-holding-a-quote-is-valid-yaml
+  (let [out (ci/render-with (template-text "release-clojars.yml")
+                            (knobs/settings {:release-paths ["it's/**"]} {} :release))]
+    (is (some #{"it's/**"} (yaml-strings out)))))
 
 ;; ── release floor (staging PR 10, 33b7ef9) ──────────────────────────────────
 

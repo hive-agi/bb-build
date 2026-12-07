@@ -508,8 +508,19 @@
   (let [{:keys [args opts]} (cli/parse-args (vec argv) {:spec cli-spec})]
     (assoc opts :repo (first args))))
 
+(defn- known-flag!
+  "Throw, naming the flag and the value, when `v` is given and is not in `known`."
+  [flag v known]
+  (when (and (some? v) (not (some #{v} known)))
+    (throw (ex-info (str flag " " (pr-str v) " is not one of " (pr-str known))
+                    {:flag flag :value v :known known}))))
+
 (defn- plan-target*
   [repo {:keys [forge wf-dir publish mode]}]
+  (known-flag! "--wf-dir" wf-dir [:github :gitea])
+  (known-flag! "--forge" forge [:github :gitea])
+  (known-flag! "--publish" publish [:clojars :gitea :none])
+  (known-flag! "--mode" mode [:pinned :rolling])
   (let [facts     (knobs/repo-facts repo)
         known     (knobs/validate (repo-ci repo))
         _         (when-not (:ok? known)
@@ -589,7 +600,7 @@
   [repo opts]
   (try
     (if-not (fs/directory? repo)
-      {:repo repo :error (str "not a directory: " repo)}
+      {:repo repo :error (str repo ": not a directory")}
       (let [plan     (plan-target repo opts)
             actual   (read-workflows repo (:dir plan))
             expected (rendered-for plan)
@@ -604,7 +615,12 @@
                                                (if (= :missing kind) "" (get actual path ""))
                                                (get expected path))]))}))
     (catch Exception e
-      {:repo repo :error (ex-message e)})))
+      ;; A nil message must still be an error: sync-task reads a nil :error
+      ;; as success.
+      (let [msg (or (ex-message e) (.getName (class e)))]
+        {:repo repo :error (if (str/starts-with? msg (str repo ": "))
+                             msg
+                             (str repo ": " msg))}))))
 
 (defn resweep-lines
   "The re-sweep list for a set of sync results: one line per repo whose managed
@@ -619,7 +635,8 @@
      (for [{:keys [repo diffs]} changed]
        (str "ci:sync: re-sweep: " repo " " (str/join "," (keys diffs))))
      (for [{:keys [repo error]} failed]
-       (str "ci:sync: re-sweep refused: " repo ": " error)))))
+       ;; every :error already starts with the repo (plan-target, sync-repo)
+       (str "ci:sync: re-sweep refused: " error)))))
 
 (defn sync-task
   "ci:sync <repo-dir>... [--wf-dir github|gitea] [--publish clojars|gitea|none]
@@ -675,8 +692,12 @@
       (println "usage: bb ci:drift <repo-dir> [--wf-dir github|gitea] [--publish clojars|gitea|none] [--mode pinned|rolling] [--forge github|gitea]")
       (System/exit (if (nil? repo) 2 0)))
     (ok-dir? repo)
-    (let [plan     (plan-target repo (parse-target argv))
-          findings (drift-findings (rendered-for plan) (read-workflows repo (:dir plan)))]
+    (let [[plan findings]
+          (try (let [plan (plan-target repo (parse-target argv))]
+                 [plan (drift-findings (rendered-for plan) (read-workflows repo (:dir plan)))])
+               (catch clojure.lang.ExceptionInfo e
+                 (println (str "ci:drift: error: " (ex-message e)))
+                 (System/exit 1)))]
       (if (empty? findings)
         (println (str "ci:drift: " repo " (" (describe-plan plan) "): clean"))
         (do (doseq [x findings] (println (finding-line x)))
