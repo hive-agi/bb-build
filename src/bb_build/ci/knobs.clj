@@ -24,13 +24,73 @@
   [s]
   (and (string? s)
        (seq s)
-       (not (Character/isDigit (char (first s))))
-       (every? #(or (Character/isLetterOrDigit (char %)) (contains? (set ".-_?!*+<>=") %)) s)))
+       (not (<= (int \0) (int (first s)) (int \9)))
+       ;; ASCII letters and digits only: Character/isLetterOrDigit also takes
+       ;; every Unicode letter, and the name is rendered into a `run:` line.
+       (every? #(or (<= (int \a) (int %) (int \z)) (<= (int \A) (int %) (int \Z))
+                    (<= (int \0) (int %) (int \9)) (contains? (set ".-_?!*+<>=") %))
+               s)))
+
+(defn- debian-package?
+  "True when `s` is a Debian package name: lower-case letters, digits and + . -,
+  at least two characters, starting with a letter or digit (Debian Policy 5.6.1).
+  Such a name is always one shell word."
+  [s]
+  (and (string? s)
+       (>= (count s) 2)
+       (let [c (first s)] (or (<= (int \0) (int c) (int \9)) (<= (int \a) (int c) (int \z))))
+       (every? #(or (<= (int \0) (int %) (int \9)) (<= (int \a) (int %) (int \z))
+                    (contains? #{\+ \. \-} %))
+               s)))
+
+;; -- the allow-list: printable ASCII ---------------------------------------
+;;
+;; Every knob string that the renderer puts into a `run:` line or a YAML
+;; scalar is printable ASCII (0x20-0x7E). An allow-list, not a deny-list: a
+;; newline, CR, NEL (U+0085), LS (U+2028) or PS (U+2029) ends a YAML line, and
+;; no list of bad characters stays complete. A :run body may also hold a
+;; newline, because it is rendered line by line into a `|` block.
+
+(defn- printable-ascii? [c] (<= 0x20 (int c) 0x7e))
+
+(defn- first-refused-code-point
+  "The first code point of `s` outside the allow-list (printable ASCII, plus
+  newline when `newline?`), or nil. Pure."
+  [s newline?]
+  (first (remove #(or (<= 0x20 % 0x7e) (and newline? (= % 10)))
+                 (map int (.toArray (.codePoints ^String s))))))
+
+(defn show
+  "`v` as printed in a refusal: pr-str, with every code unit outside printable
+  ASCII written as \\uXXXX, so the message is one printable line and an
+  invisible character is visible. Pure."
+  [v]
+  (apply str (map (fn [c] (if (printable-ascii? c) (str c) (format "\\u%04x" (int c))))
+                  (pr-str v))))
+
+(defn- ascii-only
+  "A malli :fn schema for the allow-list. The error names the first refused
+  code point."
+  [newline?]
+  [:fn {:error/fn (fn [{:keys [value]} _]
+                    (str "must be printable ASCII (0x20-0x7E" (when newline? ", and newline")
+                         "; no control character, no non-ASCII), holds "
+                         (if (string? value)
+                           (format "U+%04X" (first-refused-code-point value newline?))
+                           "a non-string")))}
+   (fn [s] (and (string? s) (nil? (first-refused-code-point s newline?))))])
+
+(def ^:private one-line
+  "A string the renderer puts on one line: printable ASCII only."
+  [:and :string (ascii-only false)])
 
 (def ^:private string-vector
-  "A vector of non-blank strings. The element type is deliberately open on
-  CONTENT (a package name, a namespace, a path glob) and closed on SHAPE."
-  [:vector [:and :string [:fn {:error/message "must not be blank"} non-blank?]]])
+  "A vector of non-blank, one-line, printable-ASCII strings. The element type
+  is deliberately open on CONTENT (a test argument, a path glob) and closed on
+  SHAPE, so every element renders on the line it is put on."
+  [:vector [:and :string
+            (ascii-only false)
+            [:fn {:error/message "must not be blank"} non-blank?]]])
 
 (def schema
   "The whole of what a repo may say about its CI. Closed at every level: an
@@ -60,8 +120,11 @@
    ;; step reads. :patch, :minor or :major: the level every release bumps by.
    [:bump-level {:optional true} [:or :boolean [:enum :patch :minor :major]]]
 
-   ;; apt package names the suite drives (vim, tmux, ripgrep, fd-find).
-   [:apt {:optional true} string-vector]
+   ;; apt package names the suite drives (vim, tmux, ripgrep, fd-find). Names
+   ;; only: no option, no version pin, no shell text.
+   [:apt {:optional true}
+    [:vector [:and :string [:fn {:error/message "must be a Debian package name ([a-z0-9][a-z0-9+.-]+)"}
+                            debian-package?]]]]
 
    ;; Extra `on.push.paths` globs for the release trigger.
    [:release-paths {:optional true} string-vector]
@@ -70,7 +133,7 @@
    ;; JVM-only class in an :import or a catch clause, which the JVM suite
    ;; cannot see.
    [:babashka-load {:optional true}
-    [:vector [:and :string [:fn {:error/message "must be a namespace name"} ns-name?]]]]
+    [:vector [:and :string (ascii-only false) [:fn {:error/message "must be a namespace name"} ns-name?]]]]
 
    ;; Extra gate steps a repo needs before the suite runs. A vector of
    ;; {:name .. :run ..}, so the step body is DATA the repo owns while the
@@ -80,16 +143,16 @@
    ;; knob per step kind.
    [:gate-steps {:optional true}
     [:vector [:map {:closed true}
-              [:name :string]
-              [:run :string]
-              [:id {:optional true} :string]]]]
+              [:name one-line]
+              [:run [:and :string (ascii-only true)]]
+              [:id {:optional true} one-line]]]]
 
    ;; The same, for the release workflow, run before the licence gate.
    [:release-steps {:optional true}
     [:vector [:map {:closed true}
-              [:name :string]
-              [:run :string]
-              [:id {:optional true} :string]]]]])
+              [:name one-line]
+              [:run [:and :string (ascii-only true)]]
+              [:id {:optional true} one-line]]]]])
 
 ;; -- the no-versions rule --------------------------------------------------
 
@@ -129,14 +192,14 @@
   "The strings in a :ci map that look like a version, as printable lines. Pure."
   [ci]
   (for [s (strings-in ci) :when (version-like? s)]
-    (str "\"" s "\" names a version; a knob never carries one")))
+    (str (show s) " names a version; a knob never carries one")))
 
 ;; -- validation ------------------------------------------------------------
 
 (defn- error-line
   "One printable line for a malli error: the :ci key path, the value, and why."
   [{:keys [in value type] :as e}]
-  (str (str/join " " (map pr-str (cons :ci in))) " " (pr-str value) ": "
+  (str (str/join " " (map pr-str (cons :ci in))) " " (show value) ": "
        (if (= type ::m/extra-key) "unknown key" (me/error-message e))))
 
 (defn validate
@@ -205,8 +268,20 @@
 
 ;; -- settings: knobs + facts -> what the renderer needs --------------------
 
+(defn- shell-safe-char? [c]
+  (or (Character/isLetterOrDigit (char c)) (contains? (set "_@%+=:,./-") c)))
+
+(defn shell-word
+  "`s` as exactly one POSIX shell word. A word made only of letters, digits and
+  _ @ % + = : , . / - is left bare (so `-n 4` and `:live` render as written);
+  anything else is single-quoted, with each ' written as '\\''. Pure."
+  [s]
+  (if (and (seq s) (every? shell-safe-char? s))
+    s
+    (str "'" (str/replace s "'" "'\\''") "'")))
+
 (defn- join-args [xs]
-  (if (seq xs) (str " " (str/join " " xs)) ""))
+  (if (seq xs) (str " " (str/join " " (map shell-word xs))) ""))
 
 (defn test-args
   "The words appended to `clojure -M:test` in `workflow`, as a string with a
@@ -279,9 +354,11 @@
                    (seq (test-args ci workflow))   (conj :test-args)
                    (seq (extra-steps ci workflow)) (conj :extra-steps))
      :tokens {:test-args         (test-args ci workflow)
-              :apt               (if (seq (:apt ci)) (str " " (str/join " " (:apt ci))) "")
+              :apt               (join-args (:apt ci))
               :fd-symlink        (fd-symlink ci)
-              :release-paths     (str/join "\n" (map #(str "      - '" % "'") (:release-paths ci)))
+              ;; each glob is a YAML SINGLE-quoted scalar, where ' is written ''
+              ;; (validation already refused any control character)
+              :release-paths     (str/join "\n" (map #(str "      - '" (str/replace % "'" "''") "'") (:release-paths ci)))
               :extra-steps       (extra-steps ci workflow)
               :bump-level        (bump-level-token (:bump-level ci))
               :babashka-requires (str/join " " (map #(str "'" %) (:babashka-load ci)))}}))

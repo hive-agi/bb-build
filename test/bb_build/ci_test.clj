@@ -33,7 +33,7 @@
       (let [f (fs/path dir ci-dir name)]
         (fs/create-dirs (fs/parent f))
         (spit (str f) text)))
-    (fs/delete-on-exit dir)
+    (.addShutdownHook (Runtime/getRuntime) (Thread. #(fs/delete-tree dir)))
     dir))
 
 (defn- write-version-edn!
@@ -511,6 +511,286 @@
                           ".github/workflows")]
     (ok-text "ci:sync" dir "--write")
     (is (= "custom\n" (slurp (str (fs/path dir ".github/workflows/notes.yml")))))))
+
+;; ── second review Q5 M1: an unknown --wf-dir, an exception with no message ──
+
+(deftest an-unknown-wf-dir-is-one-refusal-line-and-the-re-sweep-list-still-prints
+  (let [dir (fixture ".github/workflows" {})
+        res (p/sh {:continue true} "bb" "ci:sync" dir "--wf-dir" "foo")
+        out (:out res)]
+    (is (= 1 (:exit res)) "a refused repo fails the run")
+    (is (not (str/includes? (str (:err res)) "Exception")) "no stack trace")
+    (is (some #(and (str/starts-with? % (str "ci:sync: error: " dir ": "))
+                    (str/includes? % "--wf-dir")
+                    (str/includes? % ":foo"))
+              (str/split-lines out))
+        "one line naming the repo, the flag and the value")
+    (is (str/includes? out "ci:sync: re-sweep list: 0 repo(s) would change, 1 refused"))))
+
+(deftest drift-with-an-unknown-wf-dir-is-one-line-not-a-stack-trace
+  (let [dir (fixture ".github/workflows" {})
+        res (p/sh {:continue true} "bb" "ci:drift" dir "--wf-dir" "foo")]
+    (is (= 1 (:exit res)))
+    (is (= "" (str (:err res))) "no stack trace")
+    (is (= [(str "ci:drift: error: " dir ": --wf-dir :foo is not one of [:github :gitea]")]
+           (str/split-lines (:out res))))))
+
+(deftest an-unknown-forge-is-refused-not-read-as-github
+  (let [dir (fixture ".github/workflows" {})]
+    (write-version-edn! dir {:publish :clojars})
+    (let [e (try (ci/plan-target dir {:forge :foo}) nil (catch Exception e e))]
+      (is (some? e))
+      (is (str/includes? (str (ex-message e)) "--forge")))))
+
+(deftest a-sync-error-with-no-message-is-still-an-error-naming-the-class
+  (let [dir (fixture ".github/workflows" {})]
+    (with-redefs [ci/read-workflows (fn [& _] (throw (NullPointerException.)))]
+      (let [{:keys [error] :as r} (ci/sync-repo dir {})]
+        (is (contains? r :error))
+        (is (string? error))
+        (is (str/includes? (str error) "NullPointerException"))))))
+
+;; ── second review Q5 M2: :test args and :apt are one shell word each ──────────
+
+(def ^:private shell-probes
+  "The second review's probes: a regex with shell metacharacters, a glob, a
+  second command, and a single quote."
+  ["-r" "(a|b)-test" ".*-test$" "x; echo PWNED" "it's"])
+
+(defn- shell-words
+  "The words bash reads from `words-src` (a fragment of a rendered shell line),
+  expanded in a temp dir holding a file the glob probe would match. Returns
+  {:exit n :words [..]}."
+  [words-src]
+  (let [dir (str (fs/create-temp-dir {:prefix "bb-build-shell-"}))]
+    (try
+      (spit (str (fs/path dir ".x-test$")) "")
+      (let [{:keys [exit out]} (p/sh {:dir dir :continue true}
+                                     "bash" "-c" (str "printf '%s\\n' " words-src))]
+        {:exit exit :words (str/split-lines out)})
+      (finally (fs/delete-tree dir)))))
+
+(defn- after
+  "The text of the first line of `text` holding `marker`, after `marker` and
+  before `end` (or to the end of the line)."
+  [text marker end]
+  (let [line (first (filter #(str/includes? % marker) (str/split-lines text)))
+        tail (subs line (+ (str/index-of line marker) (count marker)))]
+    (if-let [i (and end (str/index-of tail end))] (subs tail 0 i) tail)))
+
+(defn- yaml-strings
+  "Every string anywhere in the parsed YAML of `text`."
+  [text]
+  (filter string? (tree-seq coll? seq (yaml/parse-string text))))
+
+(deftest test-args-reach-the-shell-as-one-word-each
+  (doseq [[tpl wf marker end] [["staging-gate.yml" :staging-gate "main) clojure -M:test" " ;;"]
+                               ["staging-gate.yml" :staging-gate "-m cognitect.test-runner" " ;;"]
+                               ["release-clojars.yml" :release "clojure -M:test" nil]
+                               ["release-gitea.yml" :release "clojure -M:test" nil]
+                               ["release-gitea-rolling.yml" :release "clojure -M:test" nil]]]
+    (testing (str tpl " " marker)
+      (let [out (ci/render-with (template-text tpl)
+                                (knobs/settings {:test {:args shell-probes}} {} wf))]
+        (is (some #(str/includes? % marker) (yaml-strings out)) "the render is still YAML")
+        (is (= {:exit 0 :words shell-probes} (shell-words (after out marker end))))))))
+
+(deftest apt-packages-reach-the-shell-as-one-word-each
+  ;; :apt is validated to Debian package names, so the probes go through
+  ;; settings directly: the quoting must hold even for a value validation
+  ;; would refuse.
+  (doseq [[tpl wf] [["staging-gate.yml" :staging-gate] ["release-clojars.yml" :release]]]
+    (testing tpl
+      (let [out (ci/render-with (template-text tpl)
+                                (knobs/settings {:apt ["vim" "x; echo PWNED" "(a|b)"]} {} wf))]
+        (is (some #(str/includes? % "--no-install-recommends") (yaml-strings out)))
+        (is (= {:exit 0 :words ["vim" "x; echo PWNED" "(a|b)"]}
+               (shell-words (after out "--no-install-recommends" nil))))))))
+
+;; ── PR 12 review B1: a control character never reaches a rendered line ──────
+
+(def ^:private control-probes
+  "Values holding a control character: newline, carriage return, tab, NUL and
+  escape. Each is refused at sync, never quoted."
+  ["line1\nline2" "a\rb" "a\tb" (str "a" (char 0) "b") (str "a" (char 27) "[0mb") (str "a" (char 127) "b")])
+
+(deftest a-control-character-in-a-test-arg-is-refused-at-sync-naming-repo-key-and-value
+  (doseq [k [:args :gate-args :release-args]
+          v control-probes]
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci {:test {k ["-n" v]}}})
+      (let [msg (str (plan-error dir))]
+        (testing (pr-str k v)
+          (is (str/includes? msg (str dir)) "names the repo")
+          (is (str/includes? msg (str (pr-str :test) " " (pr-str k))) "names the key")
+          (is (str/includes? msg (knobs/show v)) "names the value, escaped")
+          (is (str/includes? msg "control character")))))))
+
+(deftest a-control-character-in-a-release-path-is-refused-at-sync
+  (doseq [v control-probes]
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci {:release-paths [v]}})
+      (let [msg (str (plan-error dir))]
+        (is (str/includes? msg ":release-paths") (pr-str v))
+        (is (str/includes? msg "control character") (pr-str v))))))
+
+(deftest sync-of-a-newline-test-arg-is-a-refusal-not-a-would-change
+  (let [dir (fixture ".github/workflows" {})]
+    (write-version-edn! dir {:publish :clojars :ci {:test {:args ["line1\nline2"]}}})
+    (let [res (p/sh {:continue true} "bb" "ci:sync" dir)]
+      (is (= 1 (:exit res)))
+      (is (str/includes? (:out res) "re-sweep list: 0 repo(s) would change, 1 refused")))))
+
+(def ^:private review-probes
+  "Every :test value the PR 12 review probed, plus the control characters."
+  (into ["(a|b)-test" ".*-test$" "x; echo PWNED" "it's" "say \"hi\"" "a`id`b" "$(id)"
+         "-leading" "-n" "4" ":live" "" " "]
+        control-probes))
+
+(deftest every-probed-test-arg-is-refused-or-one-shell-word-in-yaml-that-parses
+  (doseq [v review-probes
+          [publish mode] [[:clojars :pinned] [:gitea :pinned] [:gitea :rolling]]]
+    (let [ci {:test {:args [v]}}]
+      (testing (pr-str publish mode v)
+        (if-not (:ok? (knobs/validate ci))
+          (is (some? (:errors (knobs/validate ci))))
+          (let [out (ci/rendered-templates publish mode ci {})]
+            (doseq [[name text] out
+                    :let [lines (filter #(str/includes? % "-M:test") (str/split-lines text))]]
+              (is (seq (yaml-strings text)) (str name " parses"))
+              (doseq [l lines
+                      :let [frag (if (str/includes? l " ;;") (after l "-M:test" " ;;") (after l "-M:test" nil))
+                            frag (if (str/includes? frag "cognitect.test-runner")
+                                   (after frag "cognitect.test-runner" nil)
+                                   frag)]]
+                (is (= {:exit 0 :words [v]} (shell-words frag)) (str name ": " l))))))))))
+
+;; ── PR 12 review round 2 B2: an allow-list, printable ASCII only ─────────────
+
+(defn- escaped
+  "Reference rendering of a refused value in a message: double-quoted, with
+  \\ \" \\n \\r \\t written as in Clojure and every other code unit outside
+  0x20-0x7E as \\uXXXX, so the message itself stays one printable line."
+  [s]
+  (str "\""
+       (apply str (map (fn [c]
+                         (let [i (int c)]
+                           (cond (= c \") "\\\""
+                                 (= c \\) "\\\\"
+                                 (= c \newline) "\\n"
+                                 (= c \return) "\\r"
+                                 (= c \tab) "\\t"
+                                 (<= 0x20 i 0x7e) (str c)
+                                 :else (format "\\u%04x" i))))
+                       s))
+       "\""))
+
+(def ^:private unicode-probes
+  "The round-2 review's line breaks (LS, PS, NEL) and other code points outside
+  printable ASCII: a Latin letter, a zero-width space, a BOM and an emoji."
+  ["a\u2028b" "a\u2029b" "a\u0085b" "caf\u00e9" "a\u200bb" "a\ufeffb" "a\ud83d\ude00b"])
+
+(defn- first-bad-code-point [s]
+  (first (filter #(not (<= 0x20 % 0x7e)) (map int (.toArray (.codePoints ^String s))))))
+
+(defn- refusal-names? [msg dir key-text v]
+  (and (str/includes? msg (str dir))
+       (str/includes? msg key-text)
+       (str/includes? msg (escaped v))
+       (str/includes? msg (format "U+%04X" (first-bad-code-point v)))))
+
+(deftest a-non-ascii-test-arg-is-refused-at-sync-naming-repo-key-and-escaped-value
+  (doseq [k [:args :gate-args :release-args]
+          v unicode-probes]
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci {:test {k ["-n" v]}}})
+      (let [msg (str (plan-error dir))]
+        (is (refusal-names? msg dir (str (pr-str :test) " " (pr-str k)) v) (str k " " (escaped v) ": " msg))))))
+
+(deftest every-knob-interpolated-into-a-run-line-or-yaml-scalar-is-printable-ascii
+  (doseq [v unicode-probes
+          [label ci] [[":release-paths" {:release-paths [v]}]
+                      [":babashka-load" {:babashka-load [(str "hive." v)]}]
+                      [":gate-steps" {:gate-steps [{:name v :run "true"}]}]
+                      [":gate-steps" {:gate-steps [{:name "n" :id v :run "true"}]}]
+                      [":gate-steps" {:gate-steps [{:name "n" :run (str "echo " v)}]}]
+                      [":release-steps" {:release-steps [{:name v :run "true"}]}]]]
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci ci})
+      (let [msg (str (plan-error dir))]
+        (is (and (str/includes? msg (str dir)) (str/includes? msg label)
+                 (str/includes? msg (format "U+%04X" (first-bad-code-point v)))
+                 (not (str/includes? msg v)))
+            (str label " " (escaped v) ": " msg))))))
+
+(deftest a-multi-line-step-run-body-is-still-accepted
+  (is (:ok? (knobs/validate {:gate-steps [{:name "Setup" :run "set -e\nsudo apt-get update\n"}]}))))
+
+(deftest sync-of-a-line-separator-arg-is-a-one-line-refusal
+  (let [dir (fixture ".github/workflows" {})]
+    (write-version-edn! dir {:publish :clojars :ci {:test {:args ["a\u2028b"]}}})
+    (let [res (p/sh {:continue true} "bb" "ci:sync" dir)]
+      (is (= 1 (:exit res)))
+      (is (str/includes? (:out res) "re-sweep list: 0 repo(s) would change, 1 refused"))
+      (is (str/includes? (:out res) "\\u2028") "the code point is shown escaped")
+      (is (not (str/includes? (:out res) "\u2028")) "and never raw"))))
+
+(defn- random-string
+  "A string of code points from a wide range: mostly printable ASCII, with
+  control characters, the YAML line breaks, Latin-1, the BMP and the astral
+  planes mixed in."
+  [^java.util.Random rnd]
+  (let [n (.nextInt rnd 9)]
+    (apply str
+           (repeatedly n
+                       #(let [cp (case (.nextInt rnd 8)
+                                   (0 1 2 3) (+ 0x20 (.nextInt rnd 95))
+                                   4 (nth [0 9 10 13 27 127 0x85 0x2028 0x2029 0xfeff 0x200b] (.nextInt rnd 11))
+                                   5 (+ 0x80 (.nextInt rnd 0x780))
+                                   6 (let [c (.nextInt rnd 0x10000)] (if (<= 0xd800 c 0xdfff) 0x41 c))
+                                   7 (+ 0x10000 (.nextInt rnd 0x100000)))]
+                          (String. (Character/toChars cp)))))))
+
+(deftest property-a-test-arg-is-refused-or-one-shell-word-in-yaml-that-parses
+  (let [rnd (java.util.Random. 20261207)]
+    (dotimes [_ 150]
+      (let [v  (random-string rnd)
+            ci {:test {:args ["-n" v]}}
+            ok (:ok? (knobs/validate ci))]
+        (if (or (not ok) (str/blank? v))
+          (is (not ok) (str "accepted " (escaped v)))
+          (let [text (get (ci/rendered-templates :clojars :pinned ci {}) "staging-gate.yml")
+                line (first (filter #(str/includes? % "main) clojure -M:test") (str/split-lines text)))]
+            (is (every? #(<= 0x20 (int %) 0x7e) v) (str "accepted non-ASCII " (escaped v)))
+            (is (seq (yaml-strings text)) (str "YAML parses for " (escaped v)))
+            (is (= {:exit 0 :words ["-n" v]} (shell-words (after line "-M:test" " ;;")))
+                (escaped v))))))))
+
+(deftest property-a-release-path-is-refused-or-read-back-exactly
+  (let [rnd (java.util.Random. 7)]
+    (dotimes [_ 150]
+      (let [v  (random-string rnd)
+            ci {:release-paths [v]}]
+        (when (:ok? (knobs/validate ci))
+          (is (every? #(<= 0x20 (int %) 0x7e) v) (str "accepted non-ASCII " (escaped v)))
+          (is (some #{v} (yaml-strings (get (ci/rendered-templates :clojars :pinned ci {}) "release.yml")))
+              (escaped v)))))))
+
+(deftest apt-takes-debian-package-names-only
+  (is (:ok? (knobs/validate {:apt ["vim" "fd-find" "libstdc++6" "g++"]})))
+  (doseq [bad ["x; echo PWNED" "(a|b)" "vim tmux" "Vim" "-y" "pkg=1"]]
+    (is (not (:ok? (knobs/validate {:apt [bad]}))) bad)))
+
+(deftest a-plain-word-renders-unquoted
+  (is (= " --skip-meta :live -n 4 hive.a-test/x"
+         (knobs/test-args {:test {:args ["--skip-meta" ":live" "-n" "4" "hive.a-test/x"]}}
+                          :staging-gate)))
+  (is (= " vim fd-find" (:apt (:tokens (knobs/settings {:apt ["vim" "fd-find"]} {} :staging-gate))))))
+
+(deftest a-release-path-holding-a-quote-is-valid-yaml
+  (let [out (ci/render-with (template-text "release-clojars.yml")
+                            (knobs/settings {:release-paths ["it's/**"]} {} :release))]
+    (is (some #{"it's/**"} (yaml-strings out)))))
 
 ;; ── release floor (staging PR 10, 33b7ef9) ──────────────────────────────────
 
