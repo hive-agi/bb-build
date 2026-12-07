@@ -39,10 +39,23 @@
                     (contains? #{\+ \. \-} %))
                s)))
 
+(defn- no-control-char?
+  "True when `s` holds no control character (below 0x20, or DEL 0x7f). Such a
+  character cannot be put on one rendered line: a newline or CR ends the YAML
+  block scalar a `run: |` line sits in, and a tab, NUL or escape is never a
+  word a repo means. Refused rather than quoted."
+  [s]
+  (and (string? s)
+       (every? #(let [i (int %)] (and (>= i 32) (not= i 127))) s)))
+
 (def ^:private string-vector
-  "A vector of non-blank strings. The element type is deliberately open on
-  CONTENT (a package name, a namespace, a path glob) and closed on SHAPE."
-  [:vector [:and :string [:fn {:error/message "must not be blank"} non-blank?]]])
+  "A vector of non-blank, one-line strings. The element type is deliberately
+  open on CONTENT (a test argument, a path glob) and closed on SHAPE: no
+  control character, so every element renders on the line it is put on."
+  [:vector [:and :string
+            [:fn {:error/message "must not be blank"} non-blank?]
+            [:fn {:error/message "must not hold a control character (newline, CR, tab, NUL, escape, DEL)"}
+             no-control-char?]]])
 
 (def schema
   "The whole of what a repo may say about its CI. Closed at every level: an
@@ -308,6 +321,8 @@
      :tokens {:test-args         (test-args ci workflow)
               :apt               (join-args (:apt ci))
               :fd-symlink        (fd-symlink ci)
+              ;; each glob is a YAML SINGLE-quoted scalar, where ' is written ''
+              ;; (validation already refused any control character)
               :release-paths     (str/join "\n" (map #(str "      - '" (str/replace % "'" "''") "'") (:release-paths ci)))
               :extra-steps       (extra-steps ci workflow)
               :bump-level        (bump-level-token (:bump-level ci))

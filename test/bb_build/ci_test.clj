@@ -607,6 +607,64 @@
         (is (= {:exit 0 :words ["vim" "x; echo PWNED" "(a|b)"]}
                (shell-words (after out "--no-install-recommends" nil))))))))
 
+;; ── PR 12 review B1: a control character never reaches a rendered line ──────
+
+(def ^:private control-probes
+  "Values holding a control character: newline, carriage return, tab, NUL and
+  escape. Each is refused at sync, never quoted."
+  ["line1\nline2" "a\rb" "a\tb" (str "a" (char 0) "b") (str "a" (char 27) "[0mb") (str "a" (char 127) "b")])
+
+(deftest a-control-character-in-a-test-arg-is-refused-at-sync-naming-repo-key-and-value
+  (doseq [k [:args :gate-args :release-args]
+          v control-probes]
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci {:test {k ["-n" v]}}})
+      (let [msg (str (plan-error dir))]
+        (testing (pr-str k v)
+          (is (str/includes? msg (str dir)) "names the repo")
+          (is (str/includes? msg (str (pr-str :test) " " (pr-str k))) "names the key")
+          (is (str/includes? msg (pr-str v)) "names the value")
+          (is (str/includes? msg "control character")))))))
+
+(deftest a-control-character-in-a-release-path-is-refused-at-sync
+  (doseq [v control-probes]
+    (let [dir (fixture ".github/workflows" {})]
+      (write-version-edn! dir {:publish :clojars :ci {:release-paths [v]}})
+      (let [msg (str (plan-error dir))]
+        (is (str/includes? msg ":release-paths") (pr-str v))
+        (is (str/includes? msg "control character") (pr-str v))))))
+
+(deftest sync-of-a-newline-test-arg-is-a-refusal-not-a-would-change
+  (let [dir (fixture ".github/workflows" {})]
+    (write-version-edn! dir {:publish :clojars :ci {:test {:args ["line1\nline2"]}}})
+    (let [res (p/sh {:continue true} "bb" "ci:sync" dir)]
+      (is (= 1 (:exit res)))
+      (is (str/includes? (:out res) "re-sweep list: 0 repo(s) would change, 1 refused")))))
+
+(def ^:private review-probes
+  "Every :test value the PR 12 review probed, plus the control characters."
+  (into ["(a|b)-test" ".*-test$" "x; echo PWNED" "it's" "say \"hi\"" "a`id`b" "$(id)"
+         "-leading" "-n" "4" ":live" "" " "]
+        control-probes))
+
+(deftest every-probed-test-arg-is-refused-or-one-shell-word-in-yaml-that-parses
+  (doseq [v review-probes
+          [publish mode] [[:clojars :pinned] [:gitea :pinned] [:gitea :rolling]]]
+    (let [ci {:test {:args [v]}}]
+      (testing (pr-str publish mode v)
+        (if-not (:ok? (knobs/validate ci))
+          (is (some? (:errors (knobs/validate ci))))
+          (let [out (ci/rendered-templates publish mode ci {})]
+            (doseq [[name text] out
+                    :let [lines (filter #(str/includes? % "-M:test") (str/split-lines text))]]
+              (is (seq (yaml-strings text)) (str name " parses"))
+              (doseq [l lines
+                      :let [frag (if (str/includes? l " ;;") (after l "-M:test" " ;;") (after l "-M:test" nil))
+                            frag (if (str/includes? frag "cognitect.test-runner")
+                                   (after frag "cognitect.test-runner" nil)
+                                   frag)]]
+                (is (= {:exit 0 :words [v]} (shell-words frag)) (str name ": " l))))))))))
+
 (deftest apt-takes-debian-package-names-only
   (is (:ok? (knobs/validate {:apt ["vim" "fd-find" "libstdc++6" "g++"]})))
   (doseq [bad ["x; echo PWNED" "(a|b)" "vim tmux" "Vim" "-y" "pkg=1"]]
