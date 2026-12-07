@@ -84,6 +84,22 @@ jobs:
       # Resolves every pin from the registries before anything runs.
       - name: Resolve declared classpath
         run: clojure -P
+<!-- ci:if :apt -->
+
+      # The system binaries the suite shells out to. Without them, a suite that
+      # drives them skips its own cases instead of failing, so this step is a
+      # coverage gate rather than a convenience.
+      - name: Install the apt packages the suite drives
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends{{apt}}
+{{fd-symlink}}
+<!-- ci:endif -->
+<!-- ci:if :extra-steps -->
+
+{{extra-steps}}
+<!-- ci:endif -->
 
       # Runs the licence gate, for a repo whose deps.edn declares a :build
       # alias that reaches hive-build.api. Skips on a repo without one.
@@ -116,6 +132,20 @@ jobs:
           sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
           bb --version
           bb test:bb
+<!-- ci:if :babashka-load -->
+
+      # Loads the namespaces under babashka rather than the JVM. A JVM-only
+      # class in an :import or a catch clause makes a namespace unloadable
+      # under bb while the JVM suite stays green, so this is the only check
+      # that can see it.
+      - name: Loads under babashka
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/bb.tar.gz \
+            "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz"
+          sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
+          bb -cp "$(clojure -Spath)" -e "(require {{babashka-requires}}) (println :bb-load-ok)"
+<!-- ci:endif -->
 
       # Runs whichever test entry point deps.edn declares.
       - name: Test
@@ -123,15 +153,23 @@ jobs:
           set -euo pipefail
           mode=$(clojure -M -e '(let [a (get-in (clojure.edn/read-string (slurp "deps.edn")) [:aliases :test])] (print (cond (:main-opts a) "main" (:exec-fn a) "exec" a "paths" :else "none")))')
           case "$mode" in
-            main) clojure -M:test ;;
+            main) clojure -M:test{{test-args}} ;;
+<!-- ci:if :test-args -->
+            exec) echo "version.edn :ci :test args are -M words; the :test alias is an exec fn"; exit 1 ;;
+<!-- ci:else -->
             exec) clojure -X:test ;;
-            paths) clojure -Sdeps '{:deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}}' -M:test -m cognitect.test-runner ;;
+<!-- ci:endif -->
+            paths) clojure -Sdeps '{:deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}}' -M:test -m cognitect.test-runner{{test-args}} ;;
             *)
               if [ -f bb.edn ] && grep -qF ' test' bb.edn; then
                 curl -fsSL -o /tmp/bb.tar.gz \
                   "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz"
                 sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
+<!-- ci:if :test-args -->
+                echo "bb test is not given version.edn :ci :test args"; exit 1
+<!-- ci:else -->
                 bb test
+<!-- ci:endif -->
               else
                 echo "no runnable :test alias or bb test task; declared classpath resolved"
               fi ;;

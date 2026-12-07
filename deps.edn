@@ -5,7 +5,8 @@
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
         babashka/fs {:mvn/version "0.5.34"}
         babashka/process {:mvn/version "0.6.25"}
-        org.babashka/cli {:mvn/version "0.12.91"}}
+        org.babashka/cli {:mvn/version "0.12.91"}
+        metosin/malli {:mvn/version "0.19.1"}}
 
  :aliases
  {:test {:extra-paths ["test"]
