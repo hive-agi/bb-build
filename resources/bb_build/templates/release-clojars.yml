@@ -25,7 +25,19 @@ on:
       # Include the workflow itself so a change to the release pipeline is
       # exercised by the very push that makes it.
       - '.github/workflows/**'
+<!-- ci:if :release-paths -->
+{{release-paths}}
+<!-- ci:endif -->
   workflow_dispatch:
+<!-- ci:if :bump-level -->
+    inputs:
+      level:
+        description: 'Version bump level'
+        required: false
+        default: 'patch'
+        type: choice
+        options: [patch, minor, major]
+<!-- ci:endif -->
 
 concurrency:
   group: release-${{ github.ref }}
@@ -40,10 +52,44 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+<!-- ci:if :apt -->
+
+      # The system binaries the suite shells out to. Without them, a suite that
+      # drives them skips its own cases instead of failing, so this step is a
+      # coverage gate rather than a convenience.
+      - name: Install the apt packages the suite drives
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends{{apt}}
+{{fd-symlink}}
+<!-- ci:endif -->
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      # Caches the resolved dependency tree across runs, keyed on the files
+      # that declare it.
+      - name: Cache Maven and gitlibs
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gitlibs
+          key: deps-${{ runner.os }}-${{ hashFiles('deps.edn', 'bb.edn') }}
+          restore-keys: |
+            deps-${{ runner.os }}-
 
       - uses: DeLaGuardo/setup-clojure@13.7.0
         with:
-          cli: latest
+          cli: 1.12.7.1681
+<!-- ci:if :extra-steps -->
+
+{{extra-steps}}
+<!-- ci:endif -->
 
       # Licence gate. LICENSE, version.edn :license and the src SPDX headers
       # must agree, and a published pom can never be retracted, so drift has to
@@ -65,26 +111,56 @@ jobs:
       - name: Test
         run: |
           if [ -d test ]; then
-            clojure -M:test
+            clojure -M:test{{test-args}}
           else
             echo "no test/ directory — nothing to gate on"
           fi
 
       # The release number comes from the tags, not from a commit back to main.
       # VERSION in the tree is a FLOOR (raise it in a staging PR to open a new
-      # minor line); this run releases patch+1 of max(VERSION, newest v* tag).
+      # minor line). When VERSION is STRICTLY above the newest v* tag, or there
+      # is no tag at all, it IS the release: x.y.0 can only ever ship by raising
+      # the floor, since a bump always increments the patch. Otherwise this run
+      # releases patch+1 of the newest tag, as before. A floor EQUAL to the tag
+      # is not above it, so it still bumps.
       - name: Resolve release base from tags
         run: |
           set -euo pipefail
           FLOOR=$(tr -d '[:space:]' < VERSION)
           LAST=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -n1 | sed 's/^v//')
-          BASE=$(printf '%s\n%s\n' "$FLOOR" "${LAST:-$FLOOR}" | sort -V | tail -n1)
-          echo "VERSION floor $FLOOR, newest tag ${LAST:-none}: base $BASE"
+          NEWER=$(printf '%s\n%s\n' "$FLOOR" "${LAST:-$FLOOR}" | sort -V | tail -n1)
+          if [ -z "$LAST" ] || { [ "$NEWER" = "$FLOOR" ] && [ "$FLOOR" != "$LAST" ]; }; then
+            BUMP=false
+            BASE=$FLOOR
+            echo "VERSION floor $FLOOR, newest tag ${LAST:-none}: releasing $BASE exactly (no bump)"
+          else
+            BUMP=true
+            BASE=$LAST
+            echo "VERSION floor $FLOOR, newest tag ${LAST:-none}: bumping patch on $BASE"
+          fi
           printf '%s\n' "$BASE" > VERSION
+          echo "BUMP=$BUMP" >> "$GITHUB_ENV"
 
       - name: Bump patch version
-        run: clojure -T:build bump :level :patch
+        if: env.BUMP == 'true'
+        run: clojure -T:build bump :level {{bump-level}}
+<!-- ci:if :changelog -->
 
+      # Runs AFTER the bump and BEFORE the tag, so the pending version
+      # describes itself. `changelog` regenerates CHANGELOG.md from the tags.
+      - name: Regenerate changelog
+        run: clojure -T:build changelog
+<!-- ci:endif -->
+
+      - name: Deploy
+        env:
+          # deps-deploy and hive-build both read CLOJARS_PASSWORD; the org
+          # secret is CLOJARS_DEPLOY_TOKEN. Map one onto the other.
+          CLOJARS_USERNAME: ${{ secrets.CLOJARS_USERNAME }}
+          CLOJARS_PASSWORD: ${{ secrets.CLOJARS_DEPLOY_TOKEN }}
+        run: clojure -T:build deploy
+
+      # After Deploy: a tag means "this version is in the registry".
       - name: Tag
         run: |
           set -euo pipefail
@@ -96,11 +172,3 @@ jobs:
           # Annotated, so the next run's tag scan and `git describe` see it.
           git tag -a "v$VER" -m "release $VER"
           git push origin "refs/tags/v$VER"
-
-      - name: Deploy
-        env:
-          # deps-deploy and hive-build both read CLOJARS_PASSWORD; the org
-          # secret is CLOJARS_DEPLOY_TOKEN. Map one onto the other.
-          CLOJARS_USERNAME: ${{ secrets.CLOJARS_USERNAME }}
-          CLOJARS_PASSWORD: ${{ secrets.CLOJARS_DEPLOY_TOKEN }}
-        run: clojure -T:build deploy
